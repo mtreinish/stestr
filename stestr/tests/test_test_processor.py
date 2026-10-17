@@ -184,6 +184,10 @@ class TestDynamicWorkerDebug(base.TestCase):
 
     def test_filtered_out_group_counted_as_done(self):
         top_dir = self.useFixture(fixtures.TempDir()).path
+        # Discovery imports the fixture module into sys.modules; pop it
+        # so that a same-named module imported later from another
+        # directory cannot break unittest discovery.
+        self.addCleanup(sys.modules.pop, "test_user", None)
         user_test = os.path.join(top_dir, "test_user.py")
         with open(user_test, "w") as f:
             f.write(
@@ -231,6 +235,10 @@ class TestDynamicWorkerDebug(base.TestCase):
         # group as done for the debug watchdog counter, like the groups
         # that ran tests do.
         top_dir = self.useFixture(fixtures.TempDir()).path
+        # Discovery imports the fixture module into sys.modules; pop it
+        # so that a same-named module imported later from another
+        # directory cannot break unittest discovery.
+        self.addCleanup(sys.modules.pop, "test_user", None)
         user_test = os.path.join(top_dir, "test_user.py")
         with open(user_test, "w") as f:
             f.write(
