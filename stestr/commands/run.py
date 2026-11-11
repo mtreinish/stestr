@@ -180,8 +180,16 @@ class Run(command.Command):
             "--random",
             action="store_true",
             default=False,
-            help="Randomize the test order after they are "
-            "partitioned into separate workers",
+            help="Randomize the order of the tests handed to the "
+            "workers. With the dynamic scheduler, the order of "
+            "the groups picked from the queue and the order of "
+            "the tests inside each group are randomized, "
+            "keeping the grouping intact. With the classic "
+            "scheduler the list handed to each worker is "
+            "shuffled, and the runner runs the tests in the "
+            "order of that list (the runner only honors the "
+            "list order when it is asked to, so a --load-list "
+            "run without --random keeps the discovery order)",
         )
         parser.add_argument(
             "--combine",
@@ -488,7 +496,11 @@ def run_command(
         discover and just execute the test specified. A file name may be used
         in place of a test name.
     :param bool random: Randomize the test order after they are partitioned
-        into separate workers
+        into separate workers. With --dynamic the groups are picked in a
+        random order by the workers; with the classic runner the list
+        file fed to the runner is shuffled and the runner runs the tests
+        in the order of that list (it is asked to with
+        --honor-list-order)
     :param bool combine: Combine the results from the test run with the
         last run in the repository
     :param list filters: A list of string regex filters to initially apply on

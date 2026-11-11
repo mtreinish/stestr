@@ -501,6 +501,15 @@ includes respecting the other scheduler options, like ``group_regex`` or
 There is also an option on ``stestr run``, ``--random`` to randomize the
 order of tests as they are passed to the workers. This is useful in certain
 use cases, especially when you want to test isolation between test cases.
+With the classic scheduler, the list of tests handed to each worker is
+shuffled, and the runner runs the tests in the order of that list: the
+runner only honors the order of a ``--load-list`` file when it is asked
+to (stestr passes ``--honor-list-order`` to it under ``--random``), so a
+``--load-list`` run without ``--random`` keeps the discovery order.
+Note that honoring the list order rebuilds the test suite as a plain
+``unittest.TestSuite``: custom suites returned by ``load_tests`` hooks
+(which carry their own ``run()``) are only preserved when the list order
+is not honored.
 
 Dynamic Scheduler
 -----------------
@@ -513,6 +522,22 @@ but this scheduler puts the list in a unified work queue. Then each individual
 test worker will query the queue for the next test to execute. This should
 result in a better worker balance than the static partitioning used by
 default which may translate to a better wall time.
+
+With the ``--random`` option, the order in which the groups are picked
+from the queue is randomized, as well as the order of the tests inside
+each group, instead of using the timing data based ordering. The
+grouping itself is preserved, so a group (e.g. a test class with a
+``group_regex`` config or ``parallel-class``) keeps its tests together
+on the worker that picked it.
+
+With the ``--random`` option, the order in which the groups are picked
+from the queue is randomized, as well as the order of the tests inside
+each group, instead of using the timing data based ordering. The
+grouping itself is preserved, so a group (e.g. a test class with a
+``group_regex`` config or ``parallel-class``) keeps its tests together
+on the worker that picked it. The option also works with the classic
+scheduler: the shuffled list of tests is fed to the runner, which runs
+them in the order of the list (see the ``--random`` section above).
 
 You can enable this new scheduler with the ``--dynamic`` flag to
 ``stestr run``. This option should also be compatible with the grouping

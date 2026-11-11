@@ -557,7 +557,9 @@ class TestProcessorFixture(fixtures.Fixture):
     :param path include_list: Path to an inclusion list file, this file
          contains a separate regex on each newline.
     :param boolean randomize: Randomize the test order after they are
-        partitioned into separate workers
+        partitioned into separate workers. The runner is also asked to
+        run the tests in the order of the shuffled list it is handed
+        (--honor-list-order), so the shuffle has an effect.
     :param bool dynamic: Use the experimental dynamic scheduler, workers
         will ask for the next test to run instead of being assigned a
         partition up front
@@ -609,6 +611,13 @@ class TestProcessorFixture(fixtures.Fixture):
         self.template = cmd_template
         self.listopt = listopt
         self.idoption = idoption
+        if randomize:
+            # The runner reorders the tests only when asked to: --random
+            # feeds a shuffled list to the workers, and the runner must
+            # run the tests in the order of that list for the shuffle to
+            # have an effect. Without --random the tests keep the
+            # discovery order, like they always did.
+            self.idoption = idoption + " --honor-list-order"
         self.repository = repository
         self.parallel = parallel
         if serial:
@@ -913,7 +922,11 @@ class TestProcessorFixture(fixtures.Fixture):
         # create single worker TestProcessorFixtures for each worker
         else:
             test_id_groups = scheduler.partition_tests(
-                test_ids, self.concurrency, self.repository, self._group_callback
+                test_ids,
+                self.concurrency,
+                self.repository,
+                self._group_callback,
+                self.randomize,
             )
         if not self.dynamic:
             for test_ids in test_id_groups:
@@ -942,7 +955,10 @@ class TestProcessorFixture(fixtures.Fixture):
             # iteration).
             self._finish_dynamic_run()
             test_id_list = scheduler.get_dynamic_test_list(
-                test_ids, self.repository, self._group_callback
+                test_ids,
+                self.repository,
+                self._group_callback,
+                self.randomize,
             )
             if not test_id_list:
                 # Nothing to run, return an empty list of processes so the
