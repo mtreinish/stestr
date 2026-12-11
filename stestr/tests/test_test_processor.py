@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -763,7 +764,9 @@ class TestDynamicWorker(base.TestCase):
         ".TestTestProcessorFixture.test_start_process_linux"
     )
 
-    def _run_worker(self, job_queue, test_path=None, top_dir=None):
+    def _run_worker(
+        self, job_queue, test_path=None, top_dir=None, inherited_read_fds=None
+    ):
         ctx = multiprocessing.get_context("spawn")
         read_conn, write_conn = ctx.Pipe(False)
         test_processor._dynamic_worker(
@@ -771,6 +774,7 @@ class TestDynamicWorker(base.TestCase):
             write_conn,
             test_path=test_path,
             top_dir=top_dir,
+            inherited_read_fds=inherited_read_fds,
         )
         write_conn.close()
         return _read_connection_output(read_conn)
@@ -874,6 +878,21 @@ class TestDynamicWorker(base.TestCase):
         statuses = {test["id"]: test["status"] for test in tests}
         self.assertIn(self._test_id, statuses)
         self.assertEqual("success", statuses[self._test_id])
+
+    def test_dynamic_worker_closes_inherited_read_fds(self):
+        # In fork mode the worker inherits the read ends of the pipes
+        # of the workers forked before it (and its own): it closes them
+        # right away, so that a worker pipe whose parent died breaks
+        # the writer with EPIPE instead of leaving it blocked forever
+        # on a full pipe. A descriptor this process does not hold must
+        # not crash the close.
+        read_r, read_w = os.pipe()
+        self.addCleanup(os.close, read_w)
+        job_queue = queue.Queue()
+        job_queue.put([self._test_id])
+        job_queue.put(None)
+        self._run_worker(job_queue, inherited_read_fds=[read_r, 9999])
+        self.assertRaises(OSError, os.fstat, read_r)
 
     def test_dynamic_worker_streams_multiplied_results(self):
         # A test that multiplies at run time (e.g. a scenario-based
@@ -1163,6 +1182,93 @@ class _RecordingMultiprocessing:
 
 
 @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+class TestDynamicStartContext(base.TestCase):
+    """The start context of the dynamic workers."""
+
+    def _fixture(self):
+        fixture = test_processor.TestProcessorFixture(
+            [
+                "stestr.tests.test_test_processor"
+                ".TestTestProcessorFixture.test_start_process_linux"
+            ],
+            "python -m stestr.subunit_runner.run $IDOPTION",
+            "--list",
+            "--load-list $IDFILE",
+            None,
+            concurrency=2,
+            dynamic=True,
+        )
+        return self.useFixture(fixture)
+
+    def test_fork_on_linux(self):
+        # The default start context is fork on Linux, where forking
+        # after the discovery is the point of the mode: the workers
+        # inherit the discovered tests through copy-on-write.
+        if sys.platform != "linux":
+            self.skipTest("fork is only used on Linux")
+        self.assertEqual(
+            multiprocessing.get_context("fork"),
+            self._fixture()._dynamic_start_context(),
+        )
+
+    def test_spawn_outside_linux(self):
+        # Forking a process after the system frameworks have been
+        # touched is unsafe, which is why CPython itself made spawn the
+        # default on macOS: only Linux forks.
+        fixture = self._fixture()
+        with mock.patch("sys.platform", "darwin"):
+            self.assertEqual(
+                multiprocessing.get_context("spawn"),
+                fixture._dynamic_start_context(),
+            )
+
+    def test_spawn_with_no_fork_env(self):
+        # STESTR_DYNAMIC_NO_FORK is the escape hatch for a fork-related
+        # regression, honored on Linux too.
+        fixture = self._fixture()
+        with mock.patch.dict(os.environ, {"STESTR_DYNAMIC_NO_FORK": "1"}):
+            self.assertEqual(
+                multiprocessing.get_context("spawn"),
+                fixture._dynamic_start_context(),
+            )
+
+
+class TestModulesUnder(base.TestCase):
+    """The selection of the modules a discovery imported."""
+
+    def test_selects_only_the_modules_of_the_tree(self):
+        # The comparison includes the final path separator: a sibling
+        # directory (proj2 next to proj) is not matched by a tree
+        # rooted at proj.
+        tmp = self.useFixture(fixtures.TempDir()).path
+        tree_mod = types.ModuleType("fake_tree_mod")
+        tree_mod.__file__ = os.path.join(tmp, "proj", "mod.py")
+        sibling_mod = types.ModuleType("fake_sibling_mod")
+        sibling_mod.__file__ = os.path.join(tmp, "proj2", "mod.py")
+        plain_mod = types.ModuleType("fake_plain_mod")
+        sys.modules["fake_tree_mod"] = tree_mod
+        sys.modules["fake_sibling_mod"] = sibling_mod
+        sys.modules["fake_plain_mod"] = plain_mod
+        self.addCleanup(sys.modules.pop, "fake_tree_mod", None)
+        self.addCleanup(sys.modules.pop, "fake_sibling_mod", None)
+        self.addCleanup(sys.modules.pop, "fake_plain_mod", None)
+        self.assertEqual(
+            ["fake_tree_mod"],
+            test_processor._modules_under(os.path.join(tmp, "proj"), set()),
+        )
+
+    def test_skips_the_modules_known_before_the_discovery(self):
+        tmp = self.useFixture(fixtures.TempDir()).path
+        tree_mod = types.ModuleType("fake_tree_mod")
+        tree_mod.__file__ = os.path.join(tmp, "proj", "mod.py")
+        sys.modules["fake_tree_mod"] = tree_mod
+        self.addCleanup(sys.modules.pop, "fake_tree_mod", None)
+        self.assertEqual(
+            [],
+            test_processor._modules_under(os.path.join(tmp, "proj"), {"fake_tree_mod"}),
+        )
+
+
 class TestProcessorDynamicRun(base.TestCase):
     _test_id = (
         "stestr.tests.test_test_processor"
@@ -1175,6 +1281,8 @@ class TestProcessorDynamicRun(base.TestCase):
         concurrency=2,
         dynamic_debug=False,
         dynamic_progress=False,
+        test_path=None,
+        top_dir=None,
     ):
         fixture = test_processor.TestProcessorFixture(
             test_ids,
@@ -1186,6 +1294,8 @@ class TestProcessorDynamicRun(base.TestCase):
             dynamic=True,
             dynamic_debug=dynamic_debug,
             dynamic_progress=dynamic_progress,
+            test_path=test_path,
+            top_dir=top_dir,
         )
         return self.useFixture(fixture)
 
@@ -1205,6 +1315,35 @@ class TestProcessorDynamicRun(base.TestCase):
         statuses = {test["id"]: test["status"] for test in tests}
         self.assertIn(self._test_id, statuses)
         self.assertEqual("success", statuses[self._test_id])
+
+    def test_dynamic_discovery_pops_its_modules(self):
+        # The in-process discovery imports the tree of the project under
+        # test into this process, and tracks its modules: the pop must
+        # remove them again, so that a same-named module in another
+        # directory is not shadowed by the stale cached one in a later
+        # discovery of this process (e.g. the next iteration of a
+        # --until-failure run).
+        top_dir = self.useFixture(fixtures.TempDir()).path
+        with open(os.path.join(top_dir, "test_popme.py"), "w") as f:
+            f.write(
+                "import unittest\n"
+                "\n"
+                "\n"
+                "class PopMeTest(unittest.TestCase):\n"
+                "    def test_popme(self):\n"
+                "        pass\n"
+            )
+        fixture = self._get_dynamic_fixture(None, test_path=top_dir, top_dir=top_dir)
+        # The discovery ran in setUp: its module is tracked and loaded.
+        self.assertIn("test_popme", fixture._dynamic_imported_modules)
+        self.assertIn("test_popme", sys.modules)
+        # This is what the fixture cleanup runs: afterwards the process
+        # is as it was before the discovery, and a second call is a
+        # no-op.
+        fixture._pop_discovered_modules()
+        self.assertNotIn("test_popme", sys.modules)
+        self.assertIsNone(fixture._dynamic_imported_modules)
+        fixture._pop_discovered_modules()
 
     def test_dynamic_run_spawns_one_worker_per_group(self):
         # Spawning one worker per CPU for a handful of groups would run a

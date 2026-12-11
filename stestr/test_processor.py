@@ -448,6 +448,9 @@ def _dynamic_worker(
     groups_done=None,
     report_missing_ids=True,
     errors_reported=None,
+    test_map=None,
+    discovery_errors=None,
+    inherited_read_fds=None,
 ):
     """Run the groups of test ids from a queue until the sentinel.
 
@@ -464,10 +467,10 @@ def _dynamic_worker(
         by all the workers of a run.
     :param subunit_pipe: The write end of the pipe used to send the
         subunit output of the tests back to the parent process.
-    :param test_path: The path of the test tree. When set, the worker
-        loads the whole tree with a unittest discovery first, like the
-        runner subprocesses of the non-dynamic mode do, and runs the
-        discovered tests matched by id. Optional.
+    :param test_path: The path of the test tree. When set and no test_map
+        was given, the worker loads the whole tree with a unittest
+        discovery first, like the runner subprocesses of the non-dynamic
+        mode do, and runs the discovered tests matched by id. Optional.
     :param top_dir: The top level directory used by that discovery.
         Optional.
     :param bool debug: Log the progress of the worker to the debug
@@ -489,10 +492,38 @@ def _dynamic_worker(
     :param errors_reported: A multiprocessing.Value shared with the
         other workers of the run, used as a flag so that the discovery
         import errors are reported by the first worker that hits them
-        only: the workers of a run all discover the same tree, and one
-        synthetic failure test per worker would repeat the same errors
-        once per worker. Optional.
+        only: the workers of a run all share the same discovery, and
+        one synthetic failure test per worker would repeat the same
+        errors once per worker. Optional.
+    :param test_map: The tests of the tree, discovered by the parent
+        process: the forked workers inherit it through copy-on-write
+        and must not discover again. When None, the worker falls back
+        to the discovery of test_path, or to loading the tests by name
+        when there is no test path either. Optional.
+    :param discovery_errors: The import errors of the discovery the
+        parent made, to report like the worker's own ones. Only used
+        with a test_map. Optional.
+    :param inherited_read_fds: The file descriptors of the read ends of
+        the worker pipes this process inherited at fork time (its own,
+        and the ones of the workers forked before it): they are closed
+        right away, else every worker pipe keeps a reader after the
+        parent is gone, and a worker blocked writing to a full pipe
+        never sees EOF and hangs instead of dying. Only used in fork
+        mode, where the numbers are shared with the parent. Optional.
     """
+    # In fork mode the child inherited the read ends of the pipes of
+    # every worker forked before it (and its own): close them right
+    # away, so that only the parent holds the read ends. A worker pipe
+    # whose readers are all gone breaks the writer with EPIPE once the
+    # parent is dead, instead of leaving it blocked forever on a full
+    # pipe. The numbers are shared with the parent at fork time, and a
+    # descriptor that this process does not hold (a dup the parent made
+    # after the fork) is simply not there to close.
+    for fd in inherited_read_fds or []:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     # NOTE(mtreinish): Duplicate the file descriptor of the pipe so the
     # writer is decoupled from the Connection object's lifetime. Without
     # this you'll be fighting random bad file descriptor errors.
@@ -536,7 +567,14 @@ def _dynamic_worker(
     )
     if debug:
         if debug_stream is None:
-            debug_stream = sys.stderr
+            # The real stderr of the worker process, not sys.stderr:
+            # the forked workers inherit the stream the parent may have
+            # replaced (a capture sink in the tests of stestr), whose
+            # debug lines would be interleaved with the run output (or
+            # swallowed) instead of landing in the worker's own debug
+            # stream. sys.__stderr__ is the original stderr of the
+            # process, the same stream the spawn fallback workers used.
+            debug_stream = sys.__stderr__ or sys.stderr
         # NOTE: The handler is registered before the discovery runs, so
         # that a handler registered later by the code of the project
         # under test (e.g. at discovery time) REPLACES this one instead
@@ -548,47 +586,49 @@ def _dynamic_worker(
         worker_name = multiprocessing.current_process().name
         picked_groups = 0
     try:
-        test_map = {}
-        if test_path:
-            # The non-dynamic mode runs the tests of a worker from a
-            # subprocess that loads the whole test tree through a unittest
-            # discovery and then filters it by the test ids. Mirror it
-            # here, so that a worker starts with the same loaded state as
-            # a non-dynamic runner: some projects rely on those import
-            # side effects, e.g. test models that register into a shared
-            # sqlalchemy metadata when their module is imported, and
-            # without them the tables of those models are never created
-            # in the test databases. It also gives the actual test
-            # objects to run, matched by id: the unittest name loader
-            # cannot resolve the ids generated dynamically by ddt.
+        if test_map is None and test_path:
+            # The spawn fallback: the worker loads the whole test tree
+            # through a unittest discovery, like the runner subprocesses
+            # of the non-dynamic mode do. The forked workers skip this:
+            # they inherited the map the parent discovered, so that the
+            # tree is imported once for the whole run. Mirroring the
+            # loaded state of a non-dynamic runner matters for the
+            # projects relying on those import side effects, e.g. test
+            # models that register into a shared sqlalchemy metadata
+            # when their module is imported, and it also gives the
+            # actual test objects to run, matched by id: the unittest
+            # name loader cannot resolve the ids generated dynamically
+            # by ddt.
             # A fresh loader, so that the errors below are the ones of
             # this worker's discovery only.
             loader = unittest.TestLoader()
             discovered = loader.discover(test_path, top_level_dir=top_dir)
+            test_map = {}
             for test in program.iterate_tests(discovered):
                 test_map[test.id()] = test
-            if loader.errors:
-                # The discovery failed to import some modules: report the
-                # errors like the non-dynamic runner reports them, so
-                # that the run fails instead of silently dropping the
-                # tests of those modules. Only the first worker that
-                # hits them reports them: the workers of a run all
-                # discover the same tree, and one synthetic failure test
-                # per worker would repeat the same errors once per
-                # worker.
-                if errors_reported is not None:
-                    with errors_reported.get_lock():
-                        report_errors = errors_reported.value == 0
-                        if report_errors:
-                            errors_reported.value = 1
-                else:
-                    report_errors = True
-                if report_errors:
-                    _emit_subunit_failure(
-                        stdout_wrapper,
-                        "stestr-worker-import-errors",
-                        "\n".join(loader.errors),
-                    )
+            discovery_errors = loader.errors
+        if discovery_errors:
+            # The discovery failed to import some modules: report the
+            # errors like the non-dynamic runner reports them, so
+            # that the run fails instead of silently dropping the
+            # tests of those modules. Only the first worker that
+            # hits them reports them: the workers of a run all share
+            # the same discovery (inherited with fork, or made of the
+            # same tree), and one synthetic failure test per worker
+            # would repeat the same errors once per worker.
+            if errors_reported is not None:
+                with errors_reported.get_lock():
+                    report_errors = errors_reported.value == 0
+                    if report_errors:
+                        errors_reported.value = 1
+            else:
+                report_errors = True
+            if report_errors:
+                _emit_subunit_failure(
+                    stdout_wrapper,
+                    "stestr-worker-import-errors",
+                    "\n".join(discovery_errors),
+                )
 
         while True:
             group = job_queue.get()
@@ -601,7 +641,7 @@ def _dynamic_worker(
                     % (worker_name, picked_groups, len(group))
                 )
                 debug_stream.flush()
-            if test_path:
+            if test_map is not None:
                 tests = []
                 for test_id in group:
                     try:
@@ -675,6 +715,25 @@ def _dynamic_worker(
         stdout_capture_wrapper.close()
         subunit_stream.close()
         sys.stdout = parent_stdout
+
+
+def _modules_under(tree_root, pre_modules):
+    """The names of the modules of the tree rooted at tree_root.
+
+    Only the modules loaded in sys.modules since pre_modules (the
+    snapshot taken before a discovery) are considered, and only those
+    whose file lies inside the tree: the comparison includes the final
+    path separator, so that a sibling directory (proj2 next to proj) is
+    not matched by a tree rooted at proj.
+    """
+    tree_prefix = os.path.abspath(tree_root) + os.sep
+    return [
+        name
+        for name, module in sys.modules.items()
+        if name not in pre_modules
+        and getattr(module, "__file__", None)
+        and os.path.abspath(module.__file__).startswith(tree_prefix)
+    ]
 
 
 class TestProcessorFixture(fixtures.Fixture):
@@ -804,6 +863,14 @@ class TestProcessorFixture(fixtures.Fixture):
         self._debug_stop = None
         self.test_path = test_path
         self.top_dir = top_dir
+        # The tests discovered in this process for the dynamic workers
+        # to inherit through copy-on-write, the import errors of that
+        # discovery, and the modules it imported (popped out of
+        # sys.modules once the workers inherited them). Built by
+        # _discover_tests_in_process.
+        self._dynamic_test_map = None
+        self._dynamic_loader_errors = None
+        self._dynamic_imported_modules = None
 
     def setUp(self):
         super().setUp()
@@ -819,6 +886,14 @@ class TestProcessorFixture(fixtures.Fixture):
             # threads) across the iterations.
             self.addCleanup(self._finish_dynamic_run)
             self._dynamic_join_timeout = _DYNAMIC_JOIN_TIMEOUT
+            # The in-process discovery imports the tree of the project
+            # under test into this process: pop its modules when the
+            # fixture is done, so that a same-named module in another
+            # directory is not shadowed by the stale cached one in a
+            # later discovery (the forked workers keep their inherited
+            # copy, and the --until-failure iterations reuse the
+            # discovered map, so nothing needs them before teardown).
+            self.addCleanup(self._pop_discovered_modules)
         variable_regex = r"\$(IDOPTION|IDFILE|IDLIST|LISTOPT)"
         variables = {}
         list_variables = {"LISTOPT": self.listopt}
@@ -855,7 +930,32 @@ class TestProcessorFixture(fixtures.Fixture):
             if self.concurrency != 1 or selection_logic or self.worker_path:
                 # Have to be able to tell each worker what to run / filter
                 # tests.
-                self.test_ids = self.list_tests()
+                if self.dynamic and self.concurrency != 1:
+                    # One in-process discovery for the whole run: the
+                    # workers fork from this process and inherit the
+                    # discovered tests through copy-on-write, so the
+                    # tree is imported once instead of once per worker
+                    # (and once more in the listing subprocess).
+                    self.test_ids = self._discover_tests_in_process()
+                    if self._dynamic_loader_errors:
+                        # The listing subprocess reported the discovery
+                        # failures and exited(100): mirror it here.
+                        sys.stdout.write(
+                            "\n=========================\n"
+                            "Failures during discovery"
+                            "\n=========================\n"
+                        )
+                        sys.stdout.write("\n".join(self._dynamic_loader_errors))
+                        sys.stdout.write(
+                            "\n" + "=" * 80 + "\n"
+                            "The above traceback was encountered during "
+                            "test discovery which imports all the found "
+                            "test modules in the specified test_path.\n"
+                        )
+                        sys.stdout.flush()
+                        exit(100)
+                else:
+                    self.test_ids = self.list_tests()
         if self.test_ids is None:
             # No test ids to supply to the program.
             self.list_file_name = None
@@ -884,6 +984,23 @@ class TestProcessorFixture(fixtures.Fixture):
             idoption = re.sub(variable_regex, subst, self.idoption)
             variables["IDOPTION"] = idoption
         self.cmd = re.sub(variable_regex, subst, cmd)
+
+    def _dynamic_start_context(self):
+        """The multiprocessing context the dynamic workers are started with.
+
+        The default is fork: the workers inherit the tests discovered
+        in this process through copy-on-write, so the tree is imported
+        once for the whole run. Forking is only used on Linux: forking
+        a process after the system frameworks have been touched is
+        unsafe, which is why CPython itself made spawn the default on
+        macOS, and the CI runs the dynamic scheduler on macOS. The
+        spawn fallback starts fresh interpreters, which each rediscover
+        the tree; it is also the escape hatch for a fork-related
+        regression (STESTR_DYNAMIC_NO_FORK).
+        """
+        if os.environ.get("STESTR_DYNAMIC_NO_FORK") or sys.platform != "linux":
+            return multiprocessing.get_context("spawn")
+        return multiprocessing.get_context("fork")
 
     def _prepare_dynamic_hash_seed(self):
         """Share one hash seed between the children of a dynamic run.
@@ -976,6 +1093,75 @@ class TestProcessorFixture(fixtures.Fixture):
             exit(100)
         ids = testlist.parse_enumeration(out)
         return ids
+
+    def _discover_tests_in_process(self):
+        """Discover the test tree in this process.
+
+        The dynamic workers fork from this process and inherit the
+        discovered tests through copy-on-write: the tree is imported
+        once for the whole run instead of once per worker (and once
+        more in the listing subprocess). The discovery reports its
+        progress like the listing child does ("Discovering tests: N"),
+        since it is the long silent phase of a run on a large tree.
+
+        The modules of the project under test that the discovery
+        imported are tracked, so that they can be popped out of
+        sys.modules once the workers inherited them
+        (_pop_discovered_modules): a same-named module in another
+        directory would otherwise be shadowed by the stale cached one
+        in a later discovery of this process.
+
+        :return: The list of the discovered test ids, in discovery
+            order.
+        """
+        # The listing subprocess was started with `python -m`, which
+        # puts the current working directory on sys.path, and its
+        # sys.argv[0] was the run module. Mirror both, since some
+        # projects derive test names from them (e.g. the iptables
+        # filter chains of Neutron); the argv is restored afterwards,
+        # the path insertion is kept, like the worker processes keep
+        # it.
+        cwd = os.getcwd()
+        if cwd not in sys.path:
+            sys.path.insert(0, cwd)
+        saved_argv = sys.argv
+        sys.argv = [run.__file__]
+        pre_modules = set(sys.modules)
+        try:
+            loader = program.ListingTestLoader(report=True)
+            discovered = loader.discover(self.test_path, top_level_dir=self.top_dir)
+        finally:
+            sys.argv = saved_argv
+        # Stop the progress ticker and print the total: the count is
+        # complete, and the parent must be single-threaded when the
+        # workers fork from it.
+        if loader.listing_progress is not None:
+            loader.listing_progress.done()
+        test_map = {}
+        test_ids = []
+        for test in program.iterate_tests(discovered):
+            test_map[test.id()] = test
+            test_ids.append(test.id())
+        self._dynamic_test_map = test_map
+        self._dynamic_loader_errors = list(loader.errors)
+        # Track the modules of the project under test: only they are
+        # at risk of shadowing a same-named module of another tree in
+        # a later discovery of this process.
+        self._dynamic_imported_modules = _modules_under(
+            self.top_dir or self.test_path, pre_modules
+        )
+        return test_ids
+
+    def _pop_discovered_modules(self):
+        """Pop the modules the discovery imported out of sys.modules.
+
+        The forked workers inherited them, and the test objects of the
+        map keep them alive: popping them here leaves this process as
+        it was before the discovery.
+        """
+        for name in self._dynamic_imported_modules or []:
+            sys.modules.pop(name, None)
+        self._dynamic_imported_modules = None
 
     def _terminate_dynamic_workers(self, workers):
         """Collect the dynamic scheduler workers.
@@ -1125,6 +1311,15 @@ class TestProcessorFixture(fixtures.Fixture):
             # iteration starts (or at fixture cleanup, for the last
             # iteration).
             self._finish_dynamic_run()
+            if self._dynamic_test_map is None and self.test_path:
+                # The id list was supplied by the user (--failing,
+                # --load-list): setUp did not discover. One in-process
+                # discovery still feeds the workers: the forked ones
+                # inherit it, and an id of the list that it did not
+                # find is reported (or skipped) per report_missing_ids.
+                # Without a test path the workers load the tests by
+                # name, like they did before the fork mode.
+                self._discover_tests_in_process()
             test_id_list = scheduler.get_dynamic_test_list(
                 test_ids,
                 self.repository,
@@ -1135,11 +1330,23 @@ class TestProcessorFixture(fixtures.Fixture):
                 # Nothing to run, return an empty list of processes so the
                 # caller can report that nothing matched.
                 return result
-            # Use spawn to launch a fresh interpreter and have the minimal
-            # amount of state from stestr when invoking the test runner.
-            # This is equivalent to non-dynamic mode using subprocess instead
-            # of multiprocessing.
-            context = multiprocessing.get_context("spawn")
+            # Fork the workers, so that they inherit the tests the
+            # parent discovered: the tree is imported once for the
+            # whole run, and the workers start without any discovery
+            # of their own. The spawn fallback starts fresh
+            # interpreters, which each rediscover the tree: it is the
+            # escape hatch for a fork-related regression
+            # (STESTR_DYNAMIC_NO_FORK), and the only option outside
+            # Linux (forking after the system frameworks have been
+            # touched is unsafe, which is why CPython itself made
+            # spawn the default on macOS).
+            context = self._dynamic_start_context()
+            use_fork = context.get_start_method() == "fork"
+            # The forked children inherit the buffered standard
+            # streams: flush them, so that no pending byte gets
+            # written once per child.
+            sys.stdout.flush()
+            sys.stderr.flush()
             # NOTE(mtreinish): The queue is scoped to the instance so it
             # stays alive as long as the fixture does. If it was garbage
             # collected while the workers are still running, the finalizer
@@ -1172,35 +1379,61 @@ class TestProcessorFixture(fixtures.Fixture):
                 test_id for group in test_id_list for test_id in group
             )
             # Shared flag for the discovery import errors: the first
-            # worker that hits them reports them (the workers all
-            # discover the same tree, so the errors would be repeated
-            # once per worker otherwise).
+            # worker that hits them reports them (the workers all share
+            # the same discovery, so the errors would be repeated once
+            # per worker otherwise).
             errors_reported = context.Value("b", 0)
             self._errors_reported = errors_reported
-            # One worker per group at most: every worker runs a full
-            # discovery of the test tree first, so spawning more workers
-            # than groups would import the tree for nothing.
+            # One worker per group at most: more workers than groups
+            # would idle (each group is handed to exactly one worker).
             num_workers = min(self.concurrency, len(test_id_list))
             # The workers are tracked on the instance, and the cleanup
             # collecting them was registered in setUp, before any of
             # them is started: a crash during the spawn loop must not
             # leave the already-started workers behind.
             self._dynamic_workers = []
+            if use_fork:
+                # The workers inherit the tests discovered in this
+                # process through copy-on-write: no test path, no
+                # discovery of their own.
+                worker_test_path = None
+                worker_test_map = self._dynamic_test_map
+            else:
+                worker_test_path = self.test_path
+                worker_test_map = None
             for i in range(num_workers):
                 fd_pipe_r, fd_pipe_w = context.Pipe(False)
+                if use_fork:
+                    # In fork mode the child inherits the read ends of
+                    # the pipes open in this process at fork time: its
+                    # own, and the ones of the workers forked before it
+                    # (kept here as the parent's read streams). It must
+                    # close them right away, else every worker pipe
+                    # keeps a reader after the parent is gone, and a
+                    # worker blocked writing to a full pipe never sees
+                    # EOF and hangs instead of dying.
+                    inherited_read_fds = [fd_pipe_r.fileno()] + [
+                        stream["stream"].fileno() for stream in result
+                    ]
+                else:
+                    # Nothing is inherited through the spawn bootstrap.
+                    inherited_read_fds = []
                 proc = context.Process(
                     target=_dynamic_worker,
                     name="worker-%s" % i,
                     args=(
                         self._test_list_queue,
                         fd_pipe_w,
-                        self.test_path,
+                        worker_test_path,
                         self.top_dir,
                         self.dynamic_debug,
                         None,
                         groups_done,
                         self.report_missing_ids,
                         errors_reported,
+                        worker_test_map,
+                        self._dynamic_loader_errors,
+                        inherited_read_fds,
                     ),
                 )
                 proc.start()

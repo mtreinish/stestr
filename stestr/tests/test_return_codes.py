@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 import fixtures
@@ -159,6 +160,42 @@ class TestReturnCodes(base.TestCase):
             inclusion_list.write("passing")
         cmd = "stestr run --include-list %s" % path
         self.assertRunExit(cmd, 0)
+
+    def test_dynamic_discovers_once(self):
+        # The dynamic scheduler imports the test tree once for the whole
+        # run: the parent discovers in-process and the workers fork from
+        # it, inheriting the discovered tests through copy-on-write. A
+        # test module counting its own imports is therefore imported
+        # exactly once, whatever the number of workers.
+        counter_path = os.path.join(self.test_dir, "imports")
+        with open(os.path.join(self.test_dir, "test_counter.py"), "w") as f:
+            f.write(
+                textwrap.dedent(
+                    """
+                    import os
+
+                    _COUNTER = os.path.join(os.path.dirname(__file__),
+                                            "imports")
+
+                    with open(_COUNTER, "a") as counter:
+                        counter.write("1")
+
+                    import unittest
+
+
+                    class TestCounter(unittest.TestCase):
+                        def test_counter(self):
+                            self.assertTrue(True)
+                    """
+                )
+            )
+        self.assertRunExit("stestr run --dynamic passing", 0)
+        with open(counter_path) as counter:
+            self.assertEqual(
+                1,
+                len(counter.read()),
+                "the test tree was imported more " "than once by the dynamic run",
+            )
 
     def test_serial_passing(self):
         self.assertRunExit("stestr run --serial passing", 0)
@@ -467,7 +504,12 @@ class TestReturnCodes(base.TestCase):
                 "    setattr(TestSetGen, 'test_destroy_%d_%s' % (_i, _s), _m)\n"
                 "delattr(TestSetGen, 'test_destroy')\n"
             )
-        out, err = self.assertRunExit("stestr run --dynamic --concurrency 2 setgen", 0)
+        # The command runs with PYTHONHASHSEED removed from the
+        # environment: tox exports one, which would make the test pass
+        # even without the seed sharing of the fixture.
+        out, err = self.assertRunExit(
+            "env -u PYTHONHASHSEED stestr run --dynamic --concurrency 2 setgen", 0
+        )
         self.assertIn("Passed: 12", out.decode())
 
     @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")

@@ -100,6 +100,7 @@ class TestRunCommand(base.TestCase):
         self.assertEqual(2, ret)
         self.assertIn("cannot honor", stdout.getvalue())
 
+
 class _IdTestCase(unittest.TestCase):
     """A test case with a controlled id, runnable as-is.
 

@@ -553,6 +553,16 @@ instead of individual tests. Options the dynamic scheduler cannot honor
 ``--pdb`` and ``--worker-file``) are rejected instead of being silently
 ignored. A concurrency of 1 degenerates to the classic serial runner.
 
+The test tree is discovered once per run, in the parent process, which
+reports the progress of that discovery on stderr (one ``Discovering
+tests: N`` line every 5 seconds, and the total with the elapsed time
+when it completes). The workers are then forked from the parent and
+inherit the discovered tests through copy-on-write, so no worker
+imports the tree again. On a platform without ``fork``, or with the
+``STESTR_DYNAMIC_NO_FORK`` environment variable set, the workers are
+spawned instead and each one discovers the tree itself, like the
+runner subprocesses of the classic scheduler do.
+
 While a dynamic run is in progress, and with the ``--dynamic-progress``
 option, every test line of the run output is annotated with the progress
 of the run: the number of results already rendered, the corresponding
@@ -592,9 +602,16 @@ the pipeline.
 The dynamic scheduler derives the generated test ids (e.g. the ids
 ddt generates from the iteration order of a set) with a shared hash
 seed: unless the user pinned ``PYTHONHASHSEED`` to a number, the run
-sets it to ``0`` for its child processes, which also keeps the ids
-stable across runs (the repository data, like the failure list and the
-timings, relies on that). The variable is restored after the run.
+sets it to ``0`` for the child processes it spawns. In the default
+fork mode the ids are all derived by this process itself, during the
+discovery the workers inherit, under the seed this process was started
+with: pin ``PYTHONHASHSEED`` in the environment to keep the generated
+ids stable across fork-mode runs (the repository data, like the failure
+list and the timings, relies on it). In the spawn fallback (a platform
+without fork, or ``STESTR_DYNAMIC_NO_FORK`` set), the listing and every
+worker is a child process: the ``0`` export makes them share one seed,
+which also keeps the ids stable across runs. The variable is restored
+after the run.
 
 Do note that the dynamic scheduler is still experimental and hasn't been as
 thoroughly tested as the default scheduler. It may not work in every use
