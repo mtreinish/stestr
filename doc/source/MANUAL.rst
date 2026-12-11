@@ -379,6 +379,18 @@ command. For instance, the tests that ``stestr run myfilter`` will run are
 shown by ``stestr list myfilter``. As with the run command, arguments to list
 are used to regex filter the tests.
 
+Discovering a large test tree imports every test module, and some modules
+are slow to import, so a discovery can stay silent for a long time. When
+the discovery takes more than 5 seconds, its progress is reported on
+stderr, one complete line per tick, with the total when it completes::
+
+  Discovering tests: 0
+  Discovering tests: 1024
+  Discovering tests: 6412.
+  Discovered 6412 tests in 63 seconds.
+
+A discovery that completes faster than that stays silent.
+
 Parallel testing
 ----------------
 
@@ -522,13 +534,6 @@ but this scheduler puts the list in a unified work queue. Then each individual
 test worker will query the queue for the next test to execute. This should
 result in a better worker balance than the static partitioning used by
 default which may translate to a better wall time.
-
-With the ``--random`` option, the order in which the groups are picked
-from the queue is randomized, as well as the order of the tests inside
-each group, instead of using the timing data based ordering. The
-grouping itself is preserved, so a group (e.g. a test class with a
-``group_regex`` config or ``parallel-class``) keeps its tests together
-on the worker that picked it.
 
 With the ``--random`` option, the order in which the groups are picked
 from the queue is randomized, as well as the order of the tests inside

@@ -58,6 +58,9 @@ class SubunitTestRunner(object):
         result, errors = self._list(test)
         if loader is not None:
             errors = loader.errors
+            progress = getattr(loader, "listing_progress", None)
+            if progress is not None:
+                progress.done()
         if errors:
             failed_descr = "\n".join(errors).encode("utf8")
             result.status(
@@ -79,8 +82,15 @@ class SubunitTestRunner(object):
 
 def main():
     runner = SubunitTestRunner
+    # The listing progress must be armed before the discovery imports
+    # the first test module, and the --list flag is known before that:
+    # look for it in argv, which the TestProgram is about to parse.
+    report = "--list" in sys.argv[1:] or "-l" in sys.argv[1:]
     program.TestProgram(
-        module=None, argv=sys.argv, testRunner=partial(runner, stdout=sys.stdout)
+        module=None,
+        argv=sys.argv,
+        testRunner=partial(runner, stdout=sys.stdout),
+        testLoader=program.ListingTestLoader(report=report),
     )
 
 

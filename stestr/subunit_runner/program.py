@@ -16,6 +16,8 @@
 import functools
 import os
 import sys
+import threading
+import time
 import unittest
 
 
@@ -149,6 +151,93 @@ def list_test(test):
         else:
             test_ids.append(test.id())
     return test_ids, errors
+
+
+class ListingProgress:
+    """Report the progress of a test discovery while it runs.
+
+    Discovering a test tree imports every test module, which for a
+    large tree can stay silent for minutes when a module is slow to
+    import or when a load_tests hook builds its tests. While the
+    enumeration runs, the count of the tests found so far is written
+    to the stream every ``interval`` seconds, one complete line per
+    tick, so that line-oriented build logs (sbuild, Jenkins) show each
+    count as it happens. When the discovery completes and anything was
+    printed, the total and the elapsed time are written, for example::
+
+        Discovering tests: 0
+        Discovering tests: 39
+        Discovering tests: 293.
+        Discovered 293 tests in 42 seconds.
+
+    A discovery that completes before the first tick prints nothing,
+    so that the output of a fast project is left unchanged.
+    """
+
+    def __init__(self, interval=5.0, stream=None):
+        self._interval = interval
+        self._stream = sys.stderr if stream is None else stream
+        self._count = 0
+        self._started = time.monotonic()
+        self._ticked = False
+        self._stop = threading.Event()
+        # The clock starts now, so that a tree whose very first module
+        # is slow to import is covered too. The ticker is a daemon: a
+        # child that dies without reaching done() (an interpreter
+        # exiting on an error) does not wait for it.
+        self._thread = threading.Thread(target=self._tick_loop, daemon=True)
+        self._thread.start()
+
+    def bump(self, count):
+        """Add the tests of a loaded module to the count found so far."""
+        self._count += count
+
+    def _tick_loop(self):
+        while not self._stop.wait(self._interval):
+            self._write("Discovering tests: %d\n" % self._count)
+
+    def _write(self, message):
+        self._ticked = True
+        self._stream.write(message)
+        self._stream.flush()
+
+    def done(self):
+        """Stop ticking, and report the total if anything was printed."""
+        self._stop.set()
+        self._thread.join()
+        if not self._ticked:
+            return
+        elapsed = int(time.monotonic() - self._started)
+        self._write("Discovering tests: %d.\n" % self._count)
+        self._stream.write(
+            "Discovered %d tests in %d seconds.\n" % (self._count, elapsed)
+        )
+        self._stream.flush()
+
+
+class ListingTestLoader(unittest.TestLoader):
+    """A TestLoader that counts the tests as the discovery finds them.
+
+    When ``report`` is true, a ListingProgress is created right away,
+    so that its clock covers the import of the very first test module,
+    and every module load feeds it the number of tests the module
+    defines. Without ``report`` -- the child processes that run the
+    tests also discover the tree -- nothing is created and nothing is
+    reported.
+    """
+
+    def __init__(self, report=False, interval=5.0, stream=None):
+        super().__init__()
+        self.listing_progress = ListingProgress(interval, stream) if report else None
+
+    def loadTestsFromModule(self, module, *args, **kwargs):
+        suite = super().loadTestsFromModule(module, *args, **kwargs)
+        if self.listing_progress is not None and suite is not None:
+            # A load_tests hook may return None (gnocchi's
+            # functional_live gabbi module, when GNOCCHI_ENDPOINT is not
+            # set): the discovery then yields no tests for the module.
+            self.listing_progress.bump(suite.countTestCases())
+        return suite
 
 
 class TestProgram(unittest.TestProgram):
