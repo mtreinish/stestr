@@ -547,6 +547,85 @@ class TestReturnCodes(base.TestCase):
             subunit=True,
         )
 
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_printing_captures_framed_stdout(self):
+        # The stdout of the tests must reach the parent as framed subunit
+        # file attachments, not as raw non-subunit bytes interleaved with
+        # the packets of the runners: the parser scans raw bytes one byte
+        # at a time, which throttles a run whose tests print (e.g. the
+        # debug logs of a project) to that scan and freezes the workers
+        # behind their full output pipes.
+        with open(os.path.join(self.test_dir, "test_printing.py"), "w") as f:
+            f.write(
+                "import unittest\n"
+                "\n"
+                "\n"
+                "class TestPrinting(unittest.TestCase):\n"
+                "    def test_prints(self):\n"
+                "        for _ in range(50):\n"
+                "            print('déjà vu stdout' * 200)\n"
+            )
+        out, err = self.assertRunExit(
+            "stestr run --dynamic --concurrency 2 printing --subunit", 0
+        )
+        # A stream of packets only: any raw non-subunit byte would make
+        # the parser raise here.
+        stream = subunit_lib.ByteStreamToStreamResult(
+            io.BytesIO(out), non_subunit_name=None
+        )
+        events = []
+        tests = []
+
+        class _Attachments(testtools.StreamResult):
+            def status(self, **kwargs):
+                has_content = kwargs.get("file_bytes")
+                if kwargs.get("file_name") == "stdout" and has_content:
+                    events.append(kwargs)
+
+        outcomes = testtools.StreamToDict(tests.append)
+        result = testtools.CopyStreamResult([outcomes, _Attachments()])
+        result.startTestRun()
+        try:
+            stream.run(result)
+        finally:
+            result.stopTestRun()
+        statuses = {test["id"]: test["status"] for test in tests}
+        self.assertEqual(
+            ["success"],
+            [s for i, s in statuses.items() if "test_printing" in i],
+        )
+        content = b"".join(bytes(event["file_bytes"]) for event in events)
+        self.assertIn("déjà vu stdout".encode("utf8"), content)
+        # The captured stdout carries no test id, like the raw
+        # non-subunit bytes it replaces.
+        attributed = [event["test_id"] for event in events if event["test_id"]]
+        self.assertEqual([], attributed)
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_printing_does_not_flood_the_output(self):
+        # The captured stdout is echoed to the output like any
+        # unattached output always was (one framed chunk per capture
+        # flush, instead of the raw byte-by-byte scan), and the result
+        # line that follows starts on a fresh line.
+        with open(os.path.join(self.test_dir, "test_printing.py"), "w") as f:
+            f.write(
+                "import unittest\n"
+                "\n"
+                "\n"
+                "class TestPrinting(unittest.TestCase):\n"
+                "    def test_prints(self):\n"
+                "        print('captured stdout marker')\n"
+            )
+        out, err = self.assertRunExit(
+            "stestr run --dynamic --concurrency 2 printing", 0
+        )
+        self.assertIn(b"captured stdout marker", out)
+        self.assertRegex(
+            out.decode(),
+            r"captured stdout marker\n\{ *\d+\} tests\.test_printing"
+            r"\.TestPrinting\.test_prints \[",
+        )
+
     def test_serial_fails_from_func(self):
         stdout = fixtures.StringStream("stdout")
         self.useFixture(stdout)

@@ -10,6 +10,7 @@
 # License for the specific language governing permissions and limitations
 # under the License.
 
+import argparse
 import io
 import multiprocessing
 import os
@@ -24,6 +25,7 @@ from unittest import mock
 
 import fixtures
 import subunit
+from subunit import v2
 import testtools
 
 from stestr import test_processor
@@ -67,6 +69,35 @@ class TestTestProcessorFixture(base.TestCase):
             platform="linux2", expected_fn=self._fixture._clear_SIGPIPE
         )
 
+    def test_random_appends_honor_list_order_to_the_idoption(self):
+        # The runner reorders the tests only when asked to: under
+        # --random the fixture appends --honor-list-order to the runner
+        # command, so that the shuffled list handed to the runner is run
+        # in its order.
+        fixture = test_processor.TestProcessorFixture(
+            ["some.module.test_id"],
+            "python -m stestr.subunit_runner.run $IDOPTION",
+            "--list",
+            "--load-list $IDFILE",
+            None,
+            concurrency=2,
+            randomize=True,
+        )
+        self.assertTrue(fixture.idoption.endswith(" --honor-list-order"))
+
+    def test_without_random_the_idoption_is_unchanged(self):
+        # Without --random the tests keep the discovery order: the
+        # runner is not asked to honor the order of the list file.
+        fixture = test_processor.TestProcessorFixture(
+            ["some.module.test_id"],
+            "python -m stestr.subunit_runner.run $IDOPTION",
+            "--list",
+            "--load-list $IDFILE",
+            None,
+            concurrency=2,
+        )
+        self.assertEqual("--load-list $IDFILE", fixture.idoption)
+
 
 def _parse_subunit_output(raw):
     case = subunit.ByteStreamToStreamResult(io.BytesIO(raw))
@@ -96,6 +127,41 @@ def _read_connection_output(read_conn):
             break
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _parse_subunit_file_events(raw, non_subunit_name="stdout"):
+    """Parse a v2 stream and return its file attachment events.
+
+    Returns a list of (test_id, file_name, file_bytes) tuples, so that
+    the tests can assert on the attachments of a stream. When
+    non_subunit_name is None the parser refuses any raw non-subunit
+    byte, which the tests use to prove that a stream is made of subunit
+    packets only.
+    """
+    case = subunit.ByteStreamToStreamResult(
+        io.BytesIO(raw), non_subunit_name=non_subunit_name
+    )
+    events = []
+
+    class _Collector(testtools.StreamResult):
+        def status(self, **kwargs):
+            has_content = kwargs.get("file_bytes")
+            if kwargs.get("file_name") is not None and has_content:
+                events.append(
+                    (
+                        kwargs.get("test_id"),
+                        kwargs["file_name"],
+                        bytes(kwargs["file_bytes"]),
+                    )
+                )
+
+    result = testtools.CopyStreamResult([testtools.StreamResult(), _Collector()])
+    result.startTestRun()
+    try:
+        case.run(result)
+    finally:
+        result.stopTestRun()
+    return events
 
 
 def _make_fake_testcase():
@@ -267,6 +333,226 @@ class TestDynamicWorkerDebug(base.TestCase):
             )
         write_conn.close()
         self.assertEqual(1, groups_done.value)
+
+
+class TestStdoutCapture(base.TestCase):
+    def _make_capture(self, flush_bytes=test_processor._STDOUT_CAPTURE_FLUSH_BYTES):
+        buf = io.BytesIO()
+        capture = test_processor._StdoutCapture(
+            v2.StreamResultToBytes(buf), flush_bytes=flush_bytes
+        )
+        return capture, buf
+
+    def test_content_flushed_on_demand(self):
+        capture, buf = self._make_capture()
+        capture.write(b"some output\n")
+        # Nothing is emitted before a flush: the content waits in the
+        # capture for the threshold or for the flush of the text
+        # wrapper the tests print into.
+        self.assertEqual(0, buf.tell())
+        capture.flush()
+        events = _parse_subunit_file_events(buf.getvalue())
+        self.assertEqual([(None, "stdout", b"some output\n")], events)
+
+    def test_content_flushed_at_threshold(self):
+        capture, buf = self._make_capture(flush_bytes=64)
+        capture.write(b"x" * 100)
+        # Crossing the threshold emits the buffered content on its own,
+        # so that a verbose test keeps its output flowing to the parent
+        # instead of buffering all of it in the worker.
+        events = _parse_subunit_file_events(buf.getvalue())
+        self.assertEqual([(None, "stdout", b"x" * 100)], events)
+
+    def test_chunks_are_emitted_across_packets(self):
+        capture, buf = self._make_capture(flush_bytes=64)
+        capture.write(b"x" * 40)
+        capture.write(b"x" * 40)
+        capture.write(b"y" * 20)
+        capture.flush()
+        # The threshold splits the content across packets, and the
+        # consumer of the stream concatenates them back (the file
+        # events of a test accumulate in the parent).
+        events = _parse_subunit_file_events(buf.getvalue())
+        self.assertEqual(
+            [(None, "stdout", b"x" * 80), (None, "stdout", b"y" * 20)], events
+        )
+
+    def test_text_wrapper_round_trip(self):
+        # The stdout of the tests reaches the capture through a
+        # TextIOWrapper: the printed text must round-trip into the
+        # attachments, multibyte characters included.
+        buf = io.BytesIO()
+        capture = test_processor._StdoutCapture(v2.StreamResultToBytes(buf))
+        wrapper = io.TextIOWrapper(capture)
+        wrapper.write("déjà vu\n")
+        wrapper.flush()
+        events = _parse_subunit_file_events(buf.getvalue())
+        self.assertEqual([(None, "stdout", "déjà vu\n".encode("utf-8"))], events)
+
+    def test_fileno_raises_unsupported_operation(self):
+        # The capture has no file descriptor: like a BytesIO, it raises
+        # UnsupportedOperation (an OSError), which the probes of
+        # sys.stdout.fileno() catch and fall back from.
+        capture, buf = self._make_capture()
+        self.assertRaises(io.UnsupportedOperation, capture.fileno)
+        # Also through the text wrapper the tests see: the argparse
+        # colorize probe of Python 3.14+ calls sys.stdout.fileno().
+        wrapper = io.TextIOWrapper(capture)
+        self.assertRaises(io.UnsupportedOperation, wrapper.fileno)
+
+    def test_argparse_under_capture(self):
+        # Constructing an argparse.ArgumentParser probes
+        # sys.stdout.fileno() on Python 3.14+ (the colorized help
+        # feature): the probe only catches OSError, so a capture
+        # without fileno made every argparse construction crash with an
+        # AttributeError in the dynamic workers (135 of the 141 test
+        # failures of the swift 2.38.3-2 build: the whole TestRelinker
+        # class, and the ring_builder_analyzer module which builds its
+        # parser at import time).
+        buf = io.BytesIO()
+        capture = test_processor._StdoutCapture(v2.StreamResultToBytes(buf))
+        wrapper = io.TextIOWrapper(capture)
+        parent = sys.stdout
+        sys.stdout = wrapper
+        try:
+            parser = argparse.ArgumentParser(description="probe")
+            parser.add_argument("--probe", action="store_true")
+            parser.print_help()
+        finally:
+            sys.stdout = parent
+        # Flush the wrapper explicitly: the capture only emits when
+        # 64 KiB have accumulated or on an explicit flush, so without
+        # this the help text only reached the stream if the worker had
+        # already captured enough output from the tests it ran before.
+        wrapper.flush()
+        # The help text went through the capture as a framed stdout
+        # attachment: it reached the stream, and the capture is still
+        # usable afterwards.
+        events = _parse_subunit_file_events(buf.getvalue())
+        self.assertIn(b"probe", b"".join(chunk for _, _, chunk in events))
+        capture.close()
+
+    def test_write_after_close_raises(self):
+        capture, buf = self._make_capture()
+        capture.write(b"before close\n")
+        capture.close()
+        self.assertRaises(ValueError, capture.write, b"after close\n")
+        events = _parse_subunit_file_events(buf.getvalue())
+        self.assertEqual([(None, "stdout", b"before close\n")], events)
+
+
+@unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+class TestResultsSubunitStream(base.TestCase):
+    def test_writes_emit_the_pending_capture_first(self):
+        # The stdout of a test is buffered in the capture sink: the
+        # writes of the results side emit it first, so that the output
+        # of a test is echoed before the result line of that test, like
+        # the raw bytes of the non-dynamic runners were.
+        raw = io.BytesIO()
+        capture = test_processor._StdoutCapture(v2.StreamResultToBytes(raw))
+        stream = test_processor._ResultsSubunitStream(raw, capture)
+        capture.write(b"the output of a test\n")
+        stream.write(b"the result packet")
+        stream.flush()
+        out = raw.getvalue()
+        self.assertLess(
+            out.index(b"the output of a test"), out.index(b"the result packet")
+        )
+
+    def test_write_with_an_empty_capture(self):
+        raw = io.BytesIO()
+        capture = test_processor._StdoutCapture(v2.StreamResultToBytes(raw))
+        stream = test_processor._ResultsSubunitStream(raw, capture)
+        stream.write(b"the result packet")
+        self.assertEqual(b"the result packet", raw.getvalue())
+
+
+class TestDynamicWorkerStdoutCapture(base.TestCase):
+    def _make_pipe(self):
+        ctx = multiprocessing.get_context("spawn")
+        return ctx.Pipe(False)
+
+    def test_captures_stdout_as_framed_attachments(self):
+        # The stdout of the tests must reach the parent as framed
+        # attachment packets, not as raw non-subunit bytes interleaved
+        # with the packets of the runner: the parser scans raw bytes one
+        # read(1) per byte, which freezes the workers behind their full
+        # output pipes on projects whose tests print. Parsing the stream
+        # of the worker with no fallback name for non-subunit content
+        # proves that it is made of packets only.
+        top_dir = self.useFixture(fixtures.TempDir()).path
+        # Discovery imports the fixture module into sys.modules; pop it
+        # so that a same-named module imported later from another
+        # directory cannot break unittest discovery.
+        self.addCleanup(sys.modules.pop, "test_printing", None)
+        with open(os.path.join(top_dir, "test_printing.py"), "w") as f:
+            f.write(
+                "import unittest\n"
+                "\n"
+                "\n"
+                "class TestPrinting(unittest.TestCase):\n"
+                "    def test_prints(self):\n"
+                "        print('déjà vu output' * 10000)\n"
+            )
+        read_conn, write_conn = self._make_pipe()
+        # The parent process reads the stream of a worker while it
+        # runs: without a concurrent reader the output of the test
+        # would fill the pipe and block the worker mid-write.
+        chunks = []
+
+        def _drain():
+            while True:
+                try:
+                    chunk = os.read(read_conn.fileno(), 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+
+        reader = threading.Thread(target=_drain)
+        reader.start()
+        job_queue = queue.Queue()
+        job_queue.put(["test_printing.TestPrinting.test_prints"])
+        job_queue.put(None)
+        test_processor._dynamic_worker(
+            job_queue,
+            write_conn,
+            test_path=top_dir,
+            top_dir=top_dir,
+        )
+        write_conn.close()
+        reader.join(timeout=30)
+        self.assertFalse(reader.is_alive())
+        out = b"".join(chunks)
+        # A stream of packets only: any raw non-subunit byte would make
+        # the parser raise here.
+        case = subunit.ByteStreamToStreamResult(io.BytesIO(out), non_subunit_name=None)
+        tests = []
+        events = []
+
+        class _Collector(testtools.StreamResult):
+            def status(self, **kwargs):
+                has_content = kwargs.get("file_bytes")
+                if kwargs.get("file_name") == "stdout" and has_content:
+                    events.append(kwargs)
+
+        outcomes = testtools.StreamToDict(tests.append)
+        result = testtools.CopyStreamResult([outcomes, _Collector()])
+        result.startTestRun()
+        try:
+            case.run(result)
+        finally:
+            result.stopTestRun()
+        statuses = {test["id"]: test["status"] for test in tests}
+        self.assertEqual("success", statuses["test_printing.TestPrinting.test_prints"])
+        content = b"".join(bytes(event["file_bytes"]) for event in events)
+        self.assertIn("déjà vu output".encode("utf-8"), content)
+        # The captured stdout carries no test id, like the raw
+        # non-subunit bytes it replaces: the consumers of the parent
+        # process keep seeing the same events.
+        attributed = [event["test_id"] for event in events if event["test_id"]]
+        self.assertEqual([], attributed)
 
 
 class _FakeWorkerProc:
@@ -531,6 +817,48 @@ class TestDynamicWorker(base.TestCase):
             "test_leaky.TestLeakyStdout.test_ok",
         )
 
+    def _write_multiplying_module(self):
+        """Write a temp module whose test reports several results.
+
+        Like testscenarios' WithScenarios tests, the test multiplies at
+        run time into one result per scenario, each with a suffixed id:
+        the discovery and the listing see one test, the run reports
+        several. The number of results rendered by the parent therefore
+        exceeds the number of tests scheduled, which the progress
+        counter of the parent must not be confused by.
+
+        Returns the top dir and the id of the multiplying test.
+        """
+        top_dir = self.useFixture(fixtures.TempDir()).path
+        # The worker runs in this process (see _run_worker): the module
+        # imported by its discovery must be dropped from sys.modules, or
+        # a second temp module with the same name would fail to import.
+        self.addCleanup(sys.modules.pop, "test_multiply", None)
+        multiply_test = os.path.join(top_dir, "test_multiply.py")
+        with open(multiply_test, "w") as f:
+            f.write(
+                "import unittest\n"
+                "from testtools.testcase import clone_test_with_new_id\n"
+                "\n"
+                "\n"
+                "class MultiplyTest(unittest.TestCase):\n"
+                "    scenarios = ['a', 'b']\n"
+                "\n"
+                "    def test_multiply(self):\n"
+                "        pass\n"
+                "\n"
+                "    def run(self, result=None):\n"
+                "        if not self.scenarios:\n"
+                "            return super().run(result)\n"
+                "        for suffix in self.scenarios:\n"
+                "            clone = clone_test_with_new_id(\n"
+                "                self, '%s(%s)' % (self.id(), suffix)\n"
+                "            )\n"
+                "            clone.scenarios = None\n"
+                "            clone.run(result)\n"
+            )
+        return top_dir, "test_multiply.MultiplyTest.test_multiply"
+
     def test_dynamic_worker_exits_on_sentinel(self):
         job_queue = queue.Queue()
         job_queue.put(None)
@@ -546,6 +874,24 @@ class TestDynamicWorker(base.TestCase):
         statuses = {test["id"]: test["status"] for test in tests}
         self.assertIn(self._test_id, statuses)
         self.assertEqual("success", statuses[self._test_id])
+
+    def test_dynamic_worker_streams_multiplied_results(self):
+        # A test that multiplies at run time (e.g. a scenario-based
+        # test) reports one result per scenario, each with a suffixed
+        # id, while the discovery and the listing saw one test: the
+        # worker streams both results, and the progress annotation of
+        # the parent counts each of them, the first clone taking the
+        # place of the scheduled test (see the DynamicProgress tests).
+        top_dir, test_id = self._write_multiplying_module()
+        job_queue = queue.Queue()
+        job_queue.put([test_id])
+        job_queue.put(None)
+        out = self._run_worker(job_queue, test_path=top_dir, top_dir=top_dir)
+        tests = _parse_subunit_output(out)
+        results = [t for t in tests if t["status"] != "exists"]
+        # Two results rendered for the two scenarios of the one
+        # scheduled test.
+        self.assertEqual(2, len(results))
 
     def test_dynamic_worker_sentinel_after_tests(self):
         # A worker must exit cleanly when it receives the sentinel, even if
@@ -946,10 +1292,21 @@ class TestProcessorDynamicRun(base.TestCase):
             self.assertEqual("0", os.environ["PYTHONHASHSEED"])
 
     def test_dynamic_run_honors_existing_hash_seed(self):
-        # A seed the user set explicitly is not overridden.
+        # A seed the user set explicitly is not overridden, and is
+        # restored after the fixture is torn down.
         with mock.patch.dict(os.environ):
             os.environ["PYTHONHASHSEED"] = "5"
-            self._get_dynamic_fixture([self._test_id])
+            fixture = test_processor.TestProcessorFixture(
+                [self._test_id],
+                "python -m stestr.subunit_runner.run $IDOPTION",
+                "--list",
+                "--load-list $IDFILE",
+                None,
+                concurrency=2,
+                dynamic=True,
+            )
+            with fixture:
+                self.assertEqual("5", os.environ["PYTHONHASHSEED"])
             self.assertEqual("5", os.environ["PYTHONHASHSEED"])
 
     def test_dynamic_run_restores_hash_seed(self):
@@ -1175,11 +1532,7 @@ class TestProcessorDynamicRun(base.TestCase):
             self.assertIsNone(worker["stream"])
         for worker in second_workers:
             worker["proc"].join()
-
-    def test_dynamic_run_tests_no_tests(self):
-        fixture = self._get_dynamic_fixture([])
-        workers = fixture.run_tests()
-        self.assertEqual([], workers)
+            self.assertEqual(0, worker["proc"].exitcode)
 
     def test_dynamic_run_tests_progress_display(self):
         # A run without any matching test spawns no worker and displays

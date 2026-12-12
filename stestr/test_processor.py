@@ -54,17 +54,155 @@ def _emit_subunit_failure(stream, test_id, message):
     )
 
 
-# Seconds _terminate_dynamic_workers waits for a worker to exit before
-# terminating (and then killing) it.
-_DYNAMIC_JOIN_TIMEOUT = 5
 _DEBUG_WATCHDOG_INTERVAL = 30
 # Seconds the watchdog waits after signaling a worker before signaling
 # the next one, so that their stack dumps do not interleave in the
 # shared debug stream.
 _DEBUG_WATCHDOG_DUMP_DELAY = 1
+# Seconds _terminate_dynamic_workers waits for a worker to exit before
+# terminating (and then killing) it.
+_DYNAMIC_JOIN_TIMEOUT = 5
 # The subunit test statuses that mark the end of a test. See the
 # status_mask of subunit.v2.StreamResultToBytes.
 _FINAL_TEST_STATUSES = frozenset(["success", "fail", "skip", "xfail", "uxsuccess"])
+# The captured stdout of the tests is emitted as subunit file attachment
+# packets once this many bytes are buffered: small enough to keep the
+# memory of a worker bounded behind a verbose test and its output pipe
+# drained, large enough to keep the packets of the stream few.
+_STDOUT_CAPTURE_FLUSH_BYTES = 65536
+
+
+class _StdoutCapture:
+    """The stdout of the tests of a dynamic worker, captured as frames.
+
+    The workers point the stdout of the tests at a text wrapper over
+    this object instead of at the raw subunit stream: whatever the tests
+    print is buffered here and written back to the subunit stream as
+    file attachment packets, instead of as raw non-subunit bytes
+    interleaved with the packets of the runner.
+
+    The raw interleaving is what the parser of the parent process reads
+    byte by byte (the non-subunit scan of subunit.v2 issues one read(1)
+    per byte), which throttles a whole run to the speed of that scan
+    once a project prints from its tests: the workers then block on
+    their full output pipes and the tests freeze mid-flight. The framed
+    attachments take the packet fast path of the parser instead, and
+    carry the same stdout file name with no test id, so that the parent
+    process receives exactly the same events as it did for the raw
+    bytes.
+
+    The buffered content is emitted once _STDOUT_CAPTURE_FLUSH_BYTES
+    accumulate, and on flush(): a verbose test therefore keeps its
+    output flowing to the parent without the worker ever having to
+    buffer all of it.
+    """
+
+    def __init__(self, writer, flush_bytes=_STDOUT_CAPTURE_FLUSH_BYTES):
+        self._writer = writer
+        self._flush_bytes = flush_bytes
+        self._chunks = []
+        self._size = 0
+        self._closed = False
+
+    # The file-like protocol TextIOWrapper expects from its buffer.
+    def writable(self):
+        return True
+
+    def readable(self):
+        return False
+
+    def seekable(self):
+        return False
+
+    def isatty(self):
+        return False
+
+    def fileno(self):
+        # The capture has no file descriptor of its own: raise the
+        # UnsupportedOperation of a BytesIO-like stream, so that probes
+        # of sys.stdout.fileno() (the argparse colorize check of
+        # Python 3.14+ does one at every ArgumentParser construction,
+        # and only catches OSError) fall back to isatty() instead of
+        # crashing with the AttributeError a missing method would
+        # raise through the text wrapper.
+        raise io.UnsupportedOperation("stdout capture has no file descriptor")
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def close(self):
+        self.flush()
+        self._closed = True
+
+    def flush(self):
+        self._emit()
+
+    def write(self, data):
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+        if data:
+            self._chunks.append(data)
+            self._size += len(data)
+            if self._size >= self._flush_bytes:
+                self._emit()
+        return len(data)
+
+    def _emit(self):
+        if not self._chunks:
+            return
+        data = b"".join(self._chunks)
+        self._chunks = []
+        self._size = 0
+        # No test id: the file events of the captured stdout must be
+        # indistinguishable from the ones the parent process sees for
+        # the raw non-subunit bytes, so that every consumer of the
+        # stream keeps behaving the same.
+        self._writer.status(file_name="stdout", file_bytes=data)
+
+
+class _ResultsSubunitStream:
+    """Write the subunit packets of the results, capture emitted first.
+
+    The results of the runner and the captured stdout of the tests share
+    the same subunit stream. The stdout is buffered in the capture sink
+    (its framed packets are emitted every _STDOUT_CAPTURE_FLUSH_BYTES,
+    or when it is flushed), so without this proxy the print() a test
+    made would land in the stream after the result of that test: the
+    capture is only flushed when the group is done, later than the raw
+    bytes of the non-dynamic runners landed. The writes of the results
+    side go through this proxy, which emits the pending captured stdout
+    first, so that the output of a test is echoed before the result line
+    of that test.
+    """
+
+    def __init__(self, stream, capture):
+        self._stream = stream
+        self._capture = capture
+
+    def write(self, data):
+        self._capture.flush()
+        return self._stream.write(data)
+
+    def flush(self):
+        return self._stream.flush()
+
+    # The file-like protocol TextIOWrapper expects from its buffer.
+    def writable(self):
+        return True
+
+    def readable(self):
+        return False
+
+    def seekable(self):
+        return False
+
+    def isatty(self):
+        return False
+
+    @property
+    def closed(self):
+        return self._stream.closed
 
 
 class _DebugStreamResult:
@@ -349,7 +487,7 @@ def _dynamic_worker(
         a missing id is expected (the test may have been renamed since
         the list was written) and must not fail the run: pass False.
     :param errors_reported: A multiprocessing.Value shared with the
-        other workers of a run, used as a flag so that the discovery
+        other workers of the run, used as a flag so that the discovery
         import errors are reported by the first worker that hits them
         only: the workers of a run all discover the same tree, and one
         synthetic failure test per worker would repeat the same errors
@@ -372,15 +510,30 @@ def _dynamic_worker(
     # the run module. Some projects derive names from it, e.g. the
     # iptables filter chains of Neutron, so present the same value here.
     sys.argv = [run.__file__]
-    # Point the worker's stdout at the subunit stream (buffered text, the
-    # same as what a subprocess runner gets) so that any output the tests
-    # write is captured in the subunit stream instead of leaking into the
-    # parent's console. The runners of the groups are bound to this
-    # wrapper object, not to sys.stdout: a test that leaves sys.stdout
-    # replaced must not redirect the results of the later groups of the
-    # worker, like the subprocess runner binds its stream once.
-    stdout_wrapper = io.TextIOWrapper(subunit_stream)
-    sys.stdout = stdout_wrapper
+    # The stdout of the tests goes through the capture sink instead of
+    # straight into the pipe: it is written back as framed attachment
+    # packets, because the raw non-subunit bytes the parser of the
+    # parent process would otherwise scan byte by byte throttle the
+    # whole run to the speed of that scan (see _StdoutCapture). The
+    # runners of the groups write their subunit packets through a
+    # wrapper object, and not through sys.stdout: a test that leaves
+    # sys.stdout replaced must not redirect the results of the later
+    # groups of the worker, like the subprocess runner binds its stream
+    # once.
+    stdout_capture = _StdoutCapture(v2.StreamResultToBytes(subunit_stream))
+    # Line buffered: the print() a test makes must reach the capture
+    # before the result packet of that test is written (the results side
+    # emits the pending capture first, see _ResultsSubunitStream), not
+    # sit in the text layer buffer until the 8 KiB block flush.
+    stdout_capture_wrapper = io.TextIOWrapper(stdout_capture, line_buffering=True)
+    sys.stdout = stdout_capture_wrapper
+    # The results of the runner are written through a proxy emitting the
+    # pending captured stdout first: the output of a test is echoed
+    # before the result line of that test, like the raw bytes of the
+    # non-dynamic runners were (see _ResultsSubunitStream).
+    stdout_wrapper = io.TextIOWrapper(
+        _ResultsSubunitStream(subunit_stream, stdout_capture)
+    )
     if debug:
         if debug_stream is None:
             debug_stream = sys.stderr
@@ -499,14 +652,27 @@ def _dynamic_worker(
             else:
                 runner = run.SubunitTestRunner(stdout=stdout_wrapper)
             runner.run(unittest.TestSuite(tests))
+            # Flush both wrappers after each group: the packets of the
+            # group must reach the parent before the next group starts
+            # (and not be lost if the worker crashes, which is when its
+            # output matters most), and the captured stdout of a group
+            # that produced no result packet must not wait for the
+            # 64 KiB flush or the worker exit. The wrappers are flushed,
+            # not sys.stdout: a test may have left a replaced sys.stdout
+            # behind.
+            stdout_wrapper.flush()
+            stdout_capture_wrapper.flush()
             if groups_done is not None:
                 with groups_done.get_lock():
                     groups_done.value += 1
     finally:
-        # Flush the wrapper, not sys.stdout: a test may have left a
-        # replaced sys.stdout behind, and it must not break the flush of
-        # the results at exit.
+        # Flush the wrappers, not sys.stdout: a test may have left a
+        # replaced sys.stdout behind, and it must not break the flush
+        # of the results at exit. The capture is flushed (and closed)
+        # first, so that its last attachment packets are written to the
+        # stream before it is closed.
         stdout_wrapper.flush()
+        stdout_capture_wrapper.close()
         subunit_stream.close()
         sys.stdout = parent_stdout
 
@@ -562,7 +728,7 @@ class TestProcessorFixture(fixtures.Fixture):
         (--honor-list-order), so the shuffle has an effect.
     :param bool dynamic: Use the experimental dynamic scheduler, workers
         will ask for the next test to run instead of being assigned a
-        partition up front
+        partition up front.
     :param bool dynamic_progress: Annotate the output of a dynamic run
         with the progress of the run (tests rendered so far, percentage
         and a rough ETA) next to each test. Off by default: the display
@@ -649,8 +815,8 @@ class TestProcessorFixture(fixtures.Fixture):
             # _finish_dynamic_run), and this cleanup is the safety net
             # for the last iteration and for abnormal exits. Registering
             # the cleanups per run_tests() call would accumulate them
-            # (and leak worker processes, stream fds and the shared
-            # objects) across the iterations.
+            # (and leak worker processes, stream fds and watchdog
+            # threads) across the iterations.
             self.addCleanup(self._finish_dynamic_run)
             self._dynamic_join_timeout = _DYNAMIC_JOIN_TIMEOUT
         variable_regex = r"\$(IDOPTION|IDFILE|IDLIST|LISTOPT)"
@@ -837,8 +1003,9 @@ class TestProcessorFixture(fixtures.Fixture):
     def _finish_dynamic_run(self):
         """Finish a dynamic scheduler run.
 
-        Stops the feed thread, collects the worker processes, closes
-        their stream fds and releases the shared objects.
+        Stops the feed thread and the watchdog, collects the worker
+        processes, closes their stream fds and releases the shared
+        objects.
 
         Idempotent, and called from two places: at the beginning of
         every dynamic run_tests() invocation, to finish the previous
@@ -854,6 +1021,10 @@ class TestProcessorFixture(fixtures.Fixture):
         if feed_stop is not None:
             feed_stop.set()
             self._dynamic_feed_stop = None
+        debug_stop = getattr(self, "_debug_stop", None)
+        if debug_stop is not None:
+            debug_stop.set()
+            self._debug_stop = None
         workers = getattr(self, "_dynamic_workers", None) or []
         self._dynamic_workers = []
         self._terminate_dynamic_workers(workers)
@@ -982,6 +1153,11 @@ class TestProcessorFixture(fixtures.Fixture):
             # early): the pending groups are simply dropped.
             self._test_list_queue.cancel_join_thread()
 
+            # The workers are started before the groups are fed to the
+            # queue: the queue's internal semaphore is bounded by
+            # SEM_VALUE_MAX, which is 32767 on macOS, so a run with more
+            # groups than that would deadlock in put() with no consumer
+            # to drain them. The workers pull the groups as they are fed.
             groups_done = None
             if self.dynamic_debug:
                 groups_done = context.Value("i", 0)
