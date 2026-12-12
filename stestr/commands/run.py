@@ -271,6 +271,21 @@ class Run(command.Command):
             "to stderr) when nothing finishes anymore. This option has no "
             "effect without --dynamic.",
         )
+        parser.add_argument(
+            "--dynamic-progress",
+            action="store_true",
+            default=False,
+            help="Annotate the output of a dynamic run with the progress "
+            "of the run (results rendered so far, percentage and a "
+            "rough ETA) next to each test. The count is incremented "
+            "once per rendered result, and the total grows while the "
+            "run reveals tests the discovery did not schedule (a test "
+            "multiplying at run time, e.g. a scenario-based test). On "
+            "a --subunit output, where the tests are rendered by the "
+            "consumer of the stream, the same annotation is written "
+            "to stderr for every completed result it sees on the "
+            "stream. This option has no effect without --dynamic.",
+        )
         return parser
 
     def take_action(self, parsed_args):
@@ -363,6 +378,7 @@ class Run(command.Command):
             show_binary_attachments=args.show_binary_attachments,
             pdb=args.pdb,
             dynamic=args.dynamic,
+            dynamic_progress=args.dynamic_progress,
             dynamic_debug=args.dynamic_debug,
         )
 
@@ -426,6 +442,7 @@ def run_command(
     show_binary_attachments=True,
     pdb=False,
     dynamic=False,
+    dynamic_progress=False,
     dynamic_debug=False,
 ):
     """Function to execute the run command
@@ -492,6 +509,14 @@ def run_command(
         discover and just execute the test specified without launching any
         additional processes. A file name may be used in place of a test name.
     :param bool dynamic: Enable dynamic scheduling
+    :param bool dynamic_progress: Annotate the output of a dynamic run
+        with the progress of the run (results rendered, percentage and
+        a rough ETA) next to each test. The count advances by one per
+        rendered result, and the total grows while the run reveals
+        tests the discovery did not schedule. On a --subunit output
+        the same annotation is written to stderr for every completed
+        result the parent sees on the stream. Has no effect when
+        dynamic is not set.
     :param bool dynamic_debug: Enable the debug output of the dynamic
         scheduler. Has no effect when dynamic is not set.
 
@@ -720,6 +745,7 @@ def run_command(
             test_path=test_path,
             randomize=random,
             dynamic=dynamic,
+            dynamic_progress=dynamic_progress,
             dynamic_debug=dynamic_debug,
             # When the id list was supplied by the user (--failing or
             # --load-list) rather than produced by the listing of the
@@ -895,6 +921,25 @@ def _run_tests(
                 suppress_attachments=suppress_attachments,
                 all_attachments=all_attachments,
                 show_binary_attachments=show_binary_attachments,
+                # The total number of tests of the run, for the progress
+                # annotation (--dynamic-progress). Only the dynamic
+                # scheduler knows it: the fixture computed it when
+                # scheduling the groups.
+                dynamic_progress_total=(
+                    getattr(cmd, "_total_tests", None) if cmd.dynamic_progress else None
+                ),
+                # The ids the scheduler scheduled, so that the
+                # annotation recognizes the results the suite rendered
+                # beyond the schedule and grows the total accordingly.
+                dynamic_progress_ids=(
+                    getattr(cmd, "_scheduled_ids", None)
+                    if cmd.dynamic_progress
+                    else None
+                ),
+                # The number of worker streams, so that the worker
+                # prefix of each result line is right-aligned on the
+                # width of the largest worker number.
+                worker_count=len(run_procs),
             )
 
         if not until_failure:

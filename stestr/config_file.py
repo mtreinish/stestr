@@ -127,6 +127,7 @@ class TestrConf:
         randomize=False,
         parallel_class=None,
         dynamic=False,
+        dynamic_progress=False,
         dynamic_debug=False,
         report_missing_ids=True,
     ):
@@ -169,12 +170,20 @@ class TestrConf:
             matches on re.search() operation, it will be removed from the final
             test list.
         :param bool randomize: Randomize the test order after they are
-            partitioned into separate workers
+            partitioned into separate workers. With --dynamic the groups
+            are picked in a random order by the workers; with the
+            classic runner the list file fed to the runner is shuffled
+            and the runner runs the tests in the order of that list (it
+            is asked to with --honor-list-order)
         :param bool parallel_class: Set the flag to group tests together in the
             stestr scheduler by class. If both this and the corresponding
             config file option which includes `group-regex` are set, this value
             will be used.
         :param bool dynamic: Enable dynamic scheduling
+        :param bool dynamic_progress: Annotate the output of a dynamic
+            run with the progress of the run (tests done, percentage and
+            a rough ETA) next to each test. Only used when dynamic is
+            true.
         :param bool dynamic_debug: Enable the debug output of the
             dynamic scheduler. Only used when dynamic is true.
 
@@ -258,6 +267,7 @@ class TestrConf:
             include_list=include_list,
             randomize=randomize,
             dynamic=dynamic,
+            dynamic_progress=dynamic_progress,
             dynamic_debug=dynamic_debug,
             report_missing_ids=report_missing_ids,
             test_path=test_path,

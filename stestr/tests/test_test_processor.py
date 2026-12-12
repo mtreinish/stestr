@@ -230,7 +230,7 @@ class TestDynamicWorkerDebug(base.TestCase):
             "fail", statuses["test_user.TestDiscoverySeeding.test_missing"]
         )
 
-    def test_filtered_out_group_counts_tests_done(self):
+    def test_filtered_out_group_counts_groups_done(self):
         # The test ids of a group filtered out entirely still count the
         # group as done for the debug watchdog counter, like the groups
         # that ran tests do.
@@ -823,7 +823,13 @@ class TestProcessorDynamicRun(base.TestCase):
         ".TestTestProcessorFixture.test_start_process_linux"
     )
 
-    def _get_dynamic_fixture(self, test_ids, concurrency=2, dynamic_debug=False):
+    def _get_dynamic_fixture(
+        self,
+        test_ids,
+        concurrency=2,
+        dynamic_debug=False,
+        dynamic_progress=False,
+    ):
         fixture = test_processor.TestProcessorFixture(
             test_ids,
             "python -m stestr.subunit_runner.run $IDOPTION",
@@ -833,6 +839,7 @@ class TestProcessorDynamicRun(base.TestCase):
             concurrency=concurrency,
             dynamic=True,
             dynamic_debug=dynamic_debug,
+            dynamic_progress=dynamic_progress,
         )
         return self.useFixture(fixture)
 
@@ -870,6 +877,62 @@ class TestProcessorDynamicRun(base.TestCase):
         tests = _parse_subunit_output(b"".join(outputs))
         statuses = {test["id"]: test["status"] for test in tests}
         self.assertEqual("success", statuses[self._test_id])
+
+    def _capture_workers_stderr(self, fixture):
+        """Run the workers of a fixture with stderr redirected to a file.
+
+        Returns the path of the file with the stderr of the workers, so
+        that their progress output can be asserted without polluting the
+        output of the stestr suite itself.
+        """
+        tmpdir = self.useFixture(fixtures.TempDir()).path
+        stderr_path = os.path.join(tmpdir, "workers_stderr")
+        with open(stderr_path, "wb") as stderr_file:
+            stderr_fd = os.dup(2)
+            os.dup2(stderr_file.fileno(), 2)
+            try:
+                workers = fixture.run_tests()
+                for worker in workers:
+                    worker["proc"].join()
+                    self.assertEqual(0, worker["proc"].exitcode)
+            finally:
+                os.dup2(stderr_fd, 2)
+                os.close(stderr_fd)
+        return stderr_path
+
+    def test_dynamic_run_progress_disabled_by_default(self):
+        # The progress display is opt-in: without it the workers are
+        # silent on stderr (a run without a group regex would otherwise
+        # print one line per test).
+        fixture = self._get_dynamic_fixture([self._test_id])
+        stderr_path = self._capture_workers_stderr(fixture)
+        with open(stderr_path) as stderr_file:
+            self.assertEqual("", stderr_file.read())
+
+    def test_dynamic_run_exposes_total_tests(self):
+        # The total number of tests of the run is exposed for the
+        # parent, which needs it to render the results of the run.
+        fixture = self._get_dynamic_fixture([self._test_id])
+        fixture.run_tests()
+        self.assertEqual(1, fixture._total_tests)
+
+    def test_dynamic_run_exposes_scheduled_ids(self):
+        # The ids the run scheduled are exposed for the parent as well,
+        # which needs them to recognize the results the suite rendered
+        # beyond the schedule and grow the displayed total accordingly.
+        fixture = self._get_dynamic_fixture([self._test_id])
+        fixture.run_tests()
+        self.assertEqual({self._test_id}, fixture._scheduled_ids)
+
+    def test_dynamic_run_workers_stay_silent(self):
+        # The results of the workers only go to their subunit stream:
+        # whatever the run options are, the workers stay silent on
+        # stderr, so that their output cannot interleave with the
+        # rendering of the parent.
+        fixture = self._get_dynamic_fixture([self._test_id])
+        stderr_path = self._capture_workers_stderr(fixture)
+        with open(stderr_path) as stderr_file:
+            self.assertEqual("", stderr_file.read())
 
     def test_dynamic_run_shares_hash_seed(self):
         # The listing process and the workers must generate the same test
@@ -1115,6 +1178,13 @@ class TestProcessorDynamicRun(base.TestCase):
 
     def test_dynamic_run_tests_no_tests(self):
         fixture = self._get_dynamic_fixture([])
+        workers = fixture.run_tests()
+        self.assertEqual([], workers)
+
+    def test_dynamic_run_tests_progress_display(self):
+        # A run without any matching test spawns no worker and displays
+        # no progress.
+        fixture = self._get_dynamic_fixture([], dynamic_progress=True)
         workers = fixture.run_tests()
         self.assertEqual([], workers)
 

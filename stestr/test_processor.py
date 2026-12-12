@@ -561,6 +561,10 @@ class TestProcessorFixture(fixtures.Fixture):
     :param bool dynamic: Use the experimental dynamic scheduler, workers
         will ask for the next test to run instead of being assigned a
         partition up front
+    :param bool dynamic_progress: Annotate the output of a dynamic run
+        with the progress of the run (tests rendered so far, percentage
+        and a rough ETA) next to each test. Off by default: the display
+        is opt-in. Only used when dynamic is true.
     :param bool dynamic_debug: Enable the debug output of the dynamic
         scheduler (see the --dynamic-debug option of stestr run): each
         worker logs its progress to stderr and a watchdog thread
@@ -592,8 +596,9 @@ class TestProcessorFixture(fixtures.Fixture):
         include_list=None,
         randomize=False,
         dynamic=False,
-        report_missing_ids=True,
+        dynamic_progress=False,
         dynamic_debug=False,
+        report_missing_ids=True,
         test_path=None,
         top_dir=None,
     ):
@@ -619,6 +624,7 @@ class TestProcessorFixture(fixtures.Fixture):
         self.exclude_regex = exclude_regex
         self.randomize = randomize
         self.dynamic = dynamic
+        self.dynamic_progress = dynamic_progress
         self.dynamic_debug = dynamic_debug
         self._debug_stop = None
         self.test_path = test_path
@@ -870,10 +876,7 @@ class TestProcessorFixture(fixtures.Fixture):
         leak).
         """
         self._test_list_queue = None
-        self._tests_done = None
-        self._run_start = None
         self._total_tests = None
-        self._last_percent = None
         self._errors_reported = None
 
     def run_tests(self):
@@ -963,15 +966,25 @@ class TestProcessorFixture(fixtures.Fixture):
             # early): the pending groups are simply dropped.
             self._test_list_queue.cancel_join_thread()
 
+            groups_done = None
+            if self.dynamic_debug:
+                groups_done = context.Value("i", 0)
+            # The total number of tests of the run, exposed for the
+            # parent to pass to the result rendering.
+            self._total_tests = sum(len(group) for group in test_id_list)
+            # The ids of those tests, so that the result rendering can
+            # tell the results the suite rendered beyond the schedule
+            # (tests multiplying at run time) from the scheduled ones,
+            # and grow the displayed total accordingly.
+            self._scheduled_ids = frozenset(
+                test_id for group in test_id_list for test_id in group
+            )
             # Shared flag for the discovery import errors: the first
             # worker that hits them reports them (the workers all
             # discover the same tree, so the errors would be repeated
             # once per worker otherwise).
             errors_reported = context.Value("b", 0)
             self._errors_reported = errors_reported
-            groups_done = None
-            if self.dynamic_debug:
-                groups_done = context.Value("i", 0)
             # One worker per group at most: every worker runs a full
             # discovery of the test tree first, so spawning more workers
             # than groups would import the tree for nothing.

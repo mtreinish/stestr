@@ -479,6 +479,67 @@ class TestReturnCodes(base.TestCase):
         )
 
     @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_progress_display(self):
+        # The progress display is opt-in with --dynamic-progress: with
+        # the subunit-trace output every test line is annotated with the
+        # progress of the run (tests done, percentage and a rough ETA).
+        out, err = self.assertRunExit(
+            "stestr run --dynamic --dynamic-progress --concurrency 2 passing", 0
+        )
+        self.assertRegex(
+            out.decode(),
+            r"\{ *\d+\} \[ \d+/\d+ \(\d+\.\d%\) Time: "
+            r"(\d+:\d+:\d+|unknown), ETA: (~\d+:\d+:\d+|unknown)\] ",
+        )
+        # The annotation counts the results as the parent renders them:
+        # the first line of the output shows 1 test done, and the count
+        # advances by exactly one per line. A counter shared with the
+        # workers instead would start far into the run (the workers
+        # complete tests faster than the parent renders them) and
+        # repeat the same number across consecutive lines.
+        counts = [
+            (int(m.group(1)), int(m.group(2)))
+            for m in re.finditer(r"\[ *(\d+)/(\d+) \(", out.decode())
+        ]
+        self.assertEqual(1, counts[0][0])
+        self.assertEqual([n for n, _ in counts], list(range(1, len(counts) + 1)))
+        self.assertEqual({t for _, t in counts}, {counts[0][1]})
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_progress_subunit_display(self):
+        # On a --subunit output the per-test lines are rendered by the
+        # consumer of the stream: the same progress annotation is
+        # written to stderr for every completed test instead.
+        out, err = self.assertRunExit(
+            "stestr run --dynamic --dynamic-progress --concurrency 2 passing"
+            " --subunit",
+            0,
+        )
+        self.assertRegex(
+            err.decode(),
+            r"\[ \d+/\d+ \(\d+\.\d%\) Time: (\d+:\d+:\d+|unknown), "
+            r"ETA: (~\d+:\d+:\d+|unknown)\] \S+",
+        )
+        # Like on the trace output, the annotations written to stderr
+        # count the completed results seen on the stream: one per
+        # annotation, starting at one.
+        counts = [
+            (int(m.group(1)), int(m.group(2)))
+            for m in re.finditer(r"\[ *(\d+)/(\d+) \(", err.decode())
+        ]
+        self.assertEqual(1, counts[0][0])
+        self.assertEqual([n for n, _ in counts], list(range(1, len(counts) + 1)))
+        self.assertEqual({t for _, t in counts}, {counts[0][1]})
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_progress_disabled_by_default(self):
+        # Without --dynamic-progress no progress annotation is displayed
+        # on the trace output, and the workers stay silent on stderr.
+        out, err = self.assertRunExit("stestr run --dynamic --concurrency 2 passing", 0)
+        self.assertNotRegex(out.decode(), r"\[ \d+/\d+ \(\d+\.\d%\) Time:")
+        self.assertNotRegex(err.decode(), r"\[ \d+/\d+ \(\d+\.\d%\) Time:")
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
     def test_dynamic_subunit_passing(self):
         self.assertRunExit(
             "stestr run --dynamic --concurrency 2 passing --subunit",

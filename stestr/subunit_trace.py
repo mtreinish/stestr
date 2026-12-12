@@ -20,6 +20,7 @@ import functools
 import os
 import re
 import sys
+import time
 
 import subunit
 import testtools
@@ -38,6 +39,215 @@ except ImportError:
 DAY_SECONDS = 60 * 60 * 24
 FAILS = []
 RESULTS = {}
+
+# The test statuses that mark the end of a test, used by the progress
+# annotation of a dynamic scheduler run (see DynamicProgress).
+_PROGRESS_FINAL_STATUSES = frozenset(
+    ["success", "fail", "skip", "xfail", "uxsuccess", "uxfail"]
+)
+
+
+def _format_progress_duration(seconds):
+    """Format a duration as ~HH:MM:SS for a progress display."""
+    seconds = int(seconds)
+    return "~%02d:%02d:%02d" % (seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+
+
+def _format_elapsed_seconds(seconds):
+    """Format a measured duration as HH:MM:SS, without the ETA tilde."""
+    seconds = int(seconds)
+    return "%02d:%02d:%02d" % (seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+
+
+class DynamicProgress:
+    """Compute the progress annotation of a dynamic scheduler run.
+
+    With --dynamic-progress, each test line of the run output is
+    annotated with the progress of the run: the number of tests already
+    rendered, the corresponding percentage and a rough ETA
+    extrapolating the average duration of the completed tests to the
+    remaining ones, e.g.
+    ``[ 42/312 (13.5%) Time: 00:00:33, ETA: ~00:08:53]``.
+
+    The counter is incremented once per result this process renders
+    (on the raw subunit path, once per completed result it sees on the
+    stream): the number on a line is the position of the line in the
+    output of the run, advancing by one per result, so that the output
+    reads monotonically from the first to the last test. It is
+    deliberately not a counter shared with the workers: the workers
+    complete the tests faster than the parent renders them, and their
+    count would make the annotation start far into the run and repeat
+    the same number across consecutive lines of a log. A test that
+    multiplies at run time (e.g. a scenario-based test) reports several
+    results for one scheduled test, whose bare id never renders: the
+    first clone takes its place, and every further one extends the
+    total, so the displayed total is a live estimate of the size of
+    the suite.
+
+    The elapsed time is measured on the monotonic clock of the parent
+    process since the beginning of the run: the completion timestamps
+    the test results carry reflect the moment the workers ran the
+    tests, and with many workers the tests complete much faster than
+    the parent renders their results, so a timestamp-derived elapsed
+    time would lag behind the wall clock. The ETA is unknown until a
+    first test completed.
+
+    :param int total_tests: The total number of tests scheduled for the
+        run.
+    :param scheduled_ids: The set of test ids the scheduler scheduled,
+        used to recognize the results the suite renders beyond the
+        schedule: the first result of a multiplied test takes over the
+        place of the scheduled test it replaces, and every further one
+        grows the total accordingly. Optional: without it the total
+        stays constant.
+    :param clock: A callable returning the current monotonic time in
+        seconds, used to measure the elapsed time of the run. Defaults
+        to time.monotonic. Only meant to be overridden by the tests.
+    """
+
+    def __init__(self, total_tests, scheduled_ids=None, clock=None):
+        self.total_tests = total_tests
+        self.done = 0
+        self._scheduled_ids = (
+            frozenset(scheduled_ids) if scheduled_ids is not None else None
+        )
+        # The scheduled ids whose result was not rendered yet: each one
+        # is a slot of the total. A multiplied test never renders its
+        # scheduled id, and its first clone takes over the slot.
+        self._pending_ids = (
+            set(self._scheduled_ids) if self._scheduled_ids is not None else None
+        )
+        self._clock = clock if clock is not None else time.monotonic
+        self._start = self._clock()
+
+    def record_stop(self, test_id=None):
+        """Account a completed test.
+
+        A result for a test id the scheduler never scheduled (the suite
+        multiplied at run time) either takes the place of the scheduled
+        test it replaces, whose bare id never renders, or, when it is a
+        further result of the same multiplied test, extends the total
+        as well as the count.
+        """
+        self.done += 1
+        if self._pending_ids is None or test_id is None:
+            return
+        if test_id in self._pending_ids:
+            self._pending_ids.discard(test_id)
+            return
+        if test_id in self._scheduled_ids:
+            # Its slot was already transferred to a clone of it.
+            return
+        if not self._take_over_slot(test_id):
+            self.total_tests += 1
+
+    def _take_over_slot(self, test_id):
+        """Transfer the slot of the scheduled test this result replaces.
+
+        A test that multiplies at run time (e.g. a scenario-based test)
+        replaces its scheduled id with clone ids derived from it, and
+        the bare id never renders. The first clone takes over the slot
+        of the scheduled test, so that the displayed total converges to
+        the number of results the suite actually renders. Returns True
+        when a slot was taken over.
+        """
+        match = None
+        for scheduled_id in self._pending_ids:
+            if (
+                len(scheduled_id) < len(test_id)
+                and test_id.startswith(scheduled_id)
+                and test_id[len(scheduled_id)] in "(:"
+                and (match is None or len(scheduled_id) > len(match))
+            ):
+                match = scheduled_id
+        if match is None:
+            return False
+        self._pending_ids.discard(match)
+        return True
+
+    def _elapsed_seconds(self, now):
+        """Return the seconds elapsed since the beginning of the run."""
+        return max(now - self._start, 0.0)
+
+    def _eta(self, now):
+        elapsed = self._elapsed_seconds(now)
+        # The total grows with every unscheduled result counted, so
+        # done stays at or below it: the min() below is a defensive
+        # guard for callers that did not provide the scheduled ids.
+        done = min(max(self.done, 0), self.total_tests)
+        if not self.total_tests or not done:
+            return "unknown"
+        if done >= self.total_tests:
+            return "~00:00:00"
+        if elapsed <= 0:
+            # The clock did not move since the beginning of the run
+            # (e.g. a test clock advancing by steps of zero): an ETA
+            # cannot be extrapolated.
+            return "unknown"
+        return _format_progress_duration(elapsed / done * (self.total_tests - done))
+
+    def elapsed_time(self):
+        """Render the time elapsed since the beginning of the run."""
+        return _format_elapsed_seconds(self._elapsed_seconds(self._clock()))
+
+    def eta(self):
+        """Render the estimated time remaining to the end of the run."""
+        return self._eta(self._clock())
+
+    def __str__(self):
+        # The clock is read once per rendering, so that the elapsed
+        # time and the ETA of one line agree even on a clock that
+        # advances at every call.
+        now = self._clock()
+        # Same defensive guard as in _eta: the total grows with every
+        # unscheduled result counted, so done stays at or below it.
+        done = min(max(self.done, 0), self.total_tests)
+        percent = 100.0 * done / self.total_tests if self.total_tests else 100.0
+        return "[ %d/%d (%.1f%%) Time: %s, ETA: %s]" % (
+            done,
+            self.total_tests,
+            percent,
+            _format_elapsed_seconds(self._elapsed_seconds(now)),
+            self._eta(now),
+        )
+
+
+class DynamicProgressReporter(testtools.StreamResult):
+    """Emit the progress annotation of a run on stderr, per test.
+
+    Used on the raw subunit stream path (--subunit): the per-test lines
+    are rendered by the consumer of the stream, which stestr cannot
+    annotate, so the same annotation as the subunit-trace one is written
+    to stderr for every completed test, interleaved with the output of
+    the pipeline.
+
+    :param progress: The DynamicProgress instance accounting the run.
+    :param stream: The stream the annotations are written to, defaults
+        to sys.stderr.
+    """
+
+    def __init__(self, progress, stream=None):
+        super().__init__()
+        self._progress = progress
+        self._stream = stream if stream is not None else sys.stderr
+
+    def status(
+        self,
+        test_id=None,
+        test_status=None,
+        test_tags=None,
+        runnable=True,
+        file_name=None,
+        file_bytes=None,
+        eof=False,
+        mime_type=None,
+        route_code=None,
+        timestamp=None,
+    ):
+        if test_status in _PROGRESS_FINAL_STATUSES:
+            self._progress.record_stop(test_id)
+            self._stream.write("%s %s\n" % (self._progress, test_id))
+            self._stream.flush()
 
 
 def total_seconds(timedelta):
@@ -101,6 +311,74 @@ def find_worker(test):
         if tag.startswith("worker-"):
             return int(tag[7:])
     return 0
+
+
+def worker_tag(worker, worker_count=1, pad=False):
+    """Render the worker prefix of a result line.
+
+    By default the number is rendered bare, like it always was: a lot
+    of consumers of the stestr output match on the ``{N}`` prefix. The
+    pad only aligns the lines of a run that annotates them with the
+    progress of the run (--dynamic-progress): the number is then
+    right-aligned on the width of the largest worker number of the run,
+    so that the annotations line up.
+    """
+    if not pad:
+        return "{{{}}}".format(worker)
+    width = max(len(str(max(worker_count - 1, 0))), 1)
+    return "{{{}}}".format(str(worker).rjust(width))
+
+
+class CatAttachments(testtools.StreamResult):
+    """Cat the file attachment events without a test id to the output.
+
+    This is the behavior the subunit-trace output always had (it used
+    subunit.test_results.CatFiles): chunks of output that are not
+    attached to a test (a print() at import time, output a worker wrote
+    between two results) are echoed verbatim, at the position they
+    occupy in the subunit stream.
+
+    Such a chunk does not necessarily end with a newline (a test
+    printing a prompt, a partial line flushed when a worker exits),
+    which would make the next result line of the trace start glued to
+    the echoed content. The result lines are rendered through
+    show_outcome(), which separates them from an unterminated chunk
+    with ensure_newline().
+    """
+
+    def __init__(self, stream):
+        self.stream = subunit.make_stream_binary(stream)
+        # Whether the output sits at the beginning of a line: False as
+        # soon as a chunk not ending with a newline was echoed.
+        self.clean = True
+
+    def ensure_newline(self):
+        """Start a fresh line if an echoed chunk left it unterminated."""
+        if not self.clean:
+            self.stream.write(b"\n")
+            self.stream.flush()
+            self.clean = True
+
+    def status(
+        self,
+        test_id=None,
+        test_status=None,
+        test_tags=None,
+        runnable=True,
+        file_name=None,
+        file_bytes=None,
+        eof=False,
+        mime_type=None,
+        route_code=None,
+        timestamp=None,
+    ):
+        if file_name is not None:
+            # The chunks arrive as bytes or memoryview: normalize before
+            # the comparison (writing either works).
+            chunk = bytes(file_bytes)
+            self.stream.write(chunk)
+            self.stream.flush()
+            self.clean = chunk.endswith(b"\n")
 
 
 # Print out stdout/stderr if it exists, always
@@ -168,6 +446,10 @@ def show_outcome(
     suppress_attachments=False,
     all_attachments=False,
     show_binary_attachments=True,
+    progress=None,
+    worker_count=1,
+    pad=False,
+    cat=None,
 ):
     global RESULTS
     status = test["status"]
@@ -187,6 +469,21 @@ def show_outcome(
     if name == "process-returncode":
         return
 
+    # An echoed chunk of unattached output may have left the output in
+    # the middle of a line: start the result line on a fresh line. The
+    # abbreviated output writes one status character per test without
+    # any newline, so the characters keep concatenating.
+    if cat is not None and not abbreviate:
+        cat.ensure_newline()
+
+    # The progress annotation of a dynamic scheduler run, displayed at
+    # the beginning of every test line: the test on the line is counted
+    # as completed, and the elapsed time of the run is measured on the
+    # clock of the parent process.
+    if progress is not None:
+        progress.record_stop(test["id"])
+    annotation = "%s " % progress if progress is not None else ""
+
     for color in [colorizer.AnsiColorizer, colorizer.NullColorizer]:
         if not enable_color:
             color = colorizer.NullColorizer(stream)
@@ -200,7 +497,14 @@ def show_outcome(
         if abbreviate:
             color.write("F", "red")
         else:
-            stream.write("{{{}}} {} [{}] ... ".format(worker, name, duration))
+            stream.write(
+                "{} {}{} [{}] ... ".format(
+                    worker_tag(worker, worker_count, pad),
+                    annotation,
+                    name,
+                    duration,
+                )
+            )
             color.write("FAILED", "red")
             stream.write("\n")
             if not print_failures:
@@ -215,7 +519,9 @@ def show_outcome(
             if abbreviate:
                 color.write(".", "green")
             else:
-                out_string = "{{{}}} {} [{}".format(worker, name, duration)
+                out_string = "{} {}{} [{}".format(
+                    worker_tag(worker, worker_count, pad), annotation, name, duration
+                )
                 perc_diff = find_test_run_time_diff(test["id"], duration)
                 if enable_diff:
                     if perc_diff and abs(perc_diff) >= abs(float(threshold)):
@@ -240,7 +546,11 @@ def show_outcome(
                 reason = test["details"].get("reason", "")
                 if reason:
                     reason = ": " + reason.as_text()
-                stream.write("{{{}}} {} ... ".format(worker, name))
+                stream.write(
+                    "{} {}{} ... ".format(
+                        worker_tag(worker, worker_count, pad), annotation, name
+                    )
+                )
                 color.write("SKIPPED", "blue")
                 stream.write("%s" % (reason))
                 stream.write("\n")
@@ -249,8 +559,12 @@ def show_outcome(
                 stream.write("%s" % test["status"][0])
             else:
                 stream.write(
-                    "{{{}}} {} [{}] ... {}\n".format(
-                        worker, name, duration, test["status"]
+                    "{} {}{} [{}] ... {}\n".format(
+                        worker_tag(worker, worker_count, pad),
+                        annotation,
+                        name,
+                        duration,
+                        test["status"],
                     )
                 )
                 if not print_failures:
@@ -260,6 +574,11 @@ def show_outcome(
                         all_channels=True,
                         show_binary_attachments=show_binary_attachments,
                     )
+
+    if cat is not None and abbreviate:
+        # The abbreviated output writes one status character per test,
+        # without a newline: the output is left in the middle of a line.
+        cat.clean = False
 
     stream.flush()
 
@@ -424,6 +743,8 @@ def trace(
     suppress_attachments=False,
     all_attachments=False,
     show_binary_attachments=False,
+    progress=None,
+    worker_count=1,
 ):
     stream = subunit.ByteStreamToStreamResult(stdin, non_subunit_name="stdout")
     # Reset the module level state so that a trace run is not polluted by
@@ -431,6 +752,14 @@ def trace(
     # runs several tests in the same worker process).
     RESULTS.clear()
     FAILS.clear()
+    # The worker prefix of the result lines is only aligned on the width
+    # of the largest worker number when the lines carry the progress
+    # annotation of the run: without it the output keeps the bare {N}
+    # prefix it always had.
+    pad = progress is not None
+    # The file attachments without a test id are echoed like they always
+    # were, and the result lines are separated from an unterminated echo.
+    cat = CatAttachments(stdout)
     outcomes = testtools.StreamToDict(
         functools.partial(
             show_outcome,
@@ -443,12 +772,15 @@ def trace(
             suppress_attachments=suppress_attachments,
             all_attachments=all_attachments,
             show_binary_attachments=show_binary_attachments,
+            progress=progress,
+            worker_count=worker_count,
+            pad=pad,
+            cat=cat,
         )
     )
     summary = testtools.StreamSummary()
     result = testtools.CopyStreamResult([outcomes, summary])
     result = testtools.StreamResultRouter(result)
-    cat = subunit.test_results.CatFiles(stdout)
     result.add_rule(cat, "test_id", test_id=None)
     result.startTestRun()
     try:

@@ -523,6 +523,42 @@ instead of individual tests. Options the dynamic scheduler cannot honor
 ``--pdb`` and ``--worker-file``) are rejected instead of being silently
 ignored. A concurrency of 1 degenerates to the classic serial runner.
 
+While a dynamic run is in progress, and with the ``--dynamic-progress``
+option, every test line of the run output is annotated with the progress
+of the run: the number of results already rendered, the corresponding
+percentage, the time elapsed since the beginning of the run, as measured
+by the parent process, and a rough ETA extrapolating the average wall
+clock duration of the completed tests to the remaining ones::
+
+    {3} [ 42/312 (13.5%) Time: 00:00:33, ETA: ~00:08:53] mypackage.tests.test_foo [0.012s] ... ok
+
+The total number of tests, by design, is not a constant: it may grow
+while the test suite is running. Some tests multiply at run time: a
+scenario-based test, for example, reports one result per scenario,
+while the discovery only saw the one scheduled test.
+
+A test that multiplies at run time reports its results for ids the
+scheduler never scheduled. The first of them takes the place of the
+scheduled test it replaces (the scheduled id itself never renders);
+every further one increases the total test count during the test
+suite run, and the percentage will be recalculated against this new
+total. If the test suite finishes, the run always ends on an exact
+``[N/N (100.0%)]`` line, where N is the number of results the suite
+actually rendered, even when that is more than the number of tests
+scheduled at discovery. A run whose workers died before rendering
+every scheduled test may end below 100%.
+
+The display is off by default. The elapsed time is measured on the
+clock of the parent process, not from the timestamps the test results
+carry: with many workers, the tests complete much faster than their
+results are rendered, so a timestamp-derived elapsed time would lag
+behind the wall clock. The ETA stays unknown until a first test has
+completed, and is only a rough estimate. On a
+``--subunit`` output, where the test lines are rendered by the consumer
+of the stream, the same annotation is written to stderr for every
+completed result it sees on the stream, interleaved with the output of
+the pipeline.
+
 The dynamic scheduler derives the generated test ids (e.g. the ids
 ddt generates from the iteration order of a set) with a shared hash
 seed: unless the user pinned ``PYTHONHASHSEED`` to a number, the run
