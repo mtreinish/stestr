@@ -166,7 +166,10 @@ class TestReturnCodes(base.TestCase):
         # run: the parent discovers in-process and the workers fork from
         # it, inheriting the discovered tests through copy-on-write. A
         # test module counting its own imports is therefore imported
-        # exactly once, whatever the number of workers.
+        # exactly once, whatever the number of workers. The concurrency
+        # is passed explicitly: with the default one, a host with a
+        # single CPU degenerates the run to the classic serial runner,
+        # which imports the tree in each of its subprocesses.
         counter_path = os.path.join(self.test_dir, "imports")
         with open(os.path.join(self.test_dir, "test_counter.py"), "w") as f:
             f.write(
@@ -189,7 +192,7 @@ class TestReturnCodes(base.TestCase):
                     """
                 )
             )
-        self.assertRunExit("stestr run --dynamic passing", 0)
+        self.assertRunExit("stestr run --dynamic --concurrency 2 passing", 0)
         with open(counter_path) as counter:
             self.assertEqual(
                 1,
