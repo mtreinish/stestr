@@ -19,6 +19,7 @@ import os
 import os.path
 import subprocess
 import sys
+import warnings
 
 from cliff import command
 import subunit
@@ -179,8 +180,16 @@ class Run(command.Command):
             "--random",
             action="store_true",
             default=False,
-            help="Randomize the test order after they are "
-            "partitioned into separate workers",
+            help="Randomize the order of the tests handed to the "
+            "workers. With the dynamic scheduler, the order of "
+            "the groups picked from the queue and the order of "
+            "the tests inside each group are randomized, "
+            "keeping the grouping intact. With the classic "
+            "scheduler the list handed to each worker is "
+            "shuffled, and the runner runs the tests in the "
+            "order of that list (the runner only honors the "
+            "list order when it is asked to, so a --load-list "
+            "run without --random keeps the discovery order)",
         )
         parser.add_argument(
             "--combine",
@@ -244,6 +253,46 @@ class Run(command.Command):
             dest="show_binary_attachments",
             help="If set, show non-text attachments. This is "
             "generally only useful for debug purposes.",
+        )
+        parser.add_argument(
+            "--dynamic",
+            action="store_true",
+            default=False,
+            help="Enable the EXPERIMENTAL dynamic scheduler. This scheduler "
+            "is designed to to improve the worker balance. Each worker will "
+            "dynamically query the next test to run which can potentially "
+            "result in better wall time. This option is still experimental "
+            "and is not guaranteed to work in all cases. This option is also not "
+            "currently supported on Windows. If you encounter issues with this "
+            "option please file a bug at: "
+            "https://github.com/mtreinish/stestr/issues/new?template=bug_report.md",
+        )
+        parser.add_argument(
+            "--dynamic-debug",
+            action="store_true",
+            default=False,
+            help="Enable the debug output of the dynamic scheduler. Each "
+            "worker logs to stderr the group of tests it picked from the "
+            "queue and every test start and completion, and a watchdog "
+            "thread reports the state of the queue and of the workers "
+            "every 30s, requesting from the workers a stack dump (written "
+            "to stderr) when nothing finishes anymore. This option has no "
+            "effect without --dynamic.",
+        )
+        parser.add_argument(
+            "--dynamic-progress",
+            action="store_true",
+            default=False,
+            help="Annotate the output of a dynamic run with the progress "
+            "of the run (results rendered so far, percentage and a "
+            "rough ETA) next to each test. The count is incremented "
+            "once per rendered result, and the total grows while the "
+            "run reveals tests the discovery did not schedule (a test "
+            "multiplying at run time, e.g. a scenario-based test). On "
+            "a --subunit output, where the tests are rendered by the "
+            "consumer of the stream, the same annotation is written "
+            "to stderr for every completed result it sees on the "
+            "stream. This option has no effect without --dynamic.",
         )
         return parser
 
@@ -336,6 +385,9 @@ class Run(command.Command):
             all_attachments=all_attachments,
             show_binary_attachments=args.show_binary_attachments,
             pdb=args.pdb,
+            dynamic=args.dynamic,
+            dynamic_progress=args.dynamic_progress,
+            dynamic_debug=args.dynamic_debug,
         )
 
         # Always output slowest test info if requested, regardless of other
@@ -397,6 +449,9 @@ def run_command(
     all_attachments=False,
     show_binary_attachments=True,
     pdb=False,
+    dynamic=False,
+    dynamic_progress=False,
+    dynamic_debug=False,
 ):
     """Function to execute the run command
 
@@ -441,7 +496,11 @@ def run_command(
         discover and just execute the test specified. A file name may be used
         in place of a test name.
     :param bool random: Randomize the test order after they are partitioned
-        into separate workers
+        into separate workers. With --dynamic the groups are picked in a
+        random order by the workers; with the classic runner the list
+        file fed to the runner is shuffled and the runner runs the tests
+        in the order of that list (it is asked to with
+        --honor-list-order)
     :param bool combine: Combine the results from the test run with the
         last run in the repository
     :param list filters: A list of string regex filters to initially apply on
@@ -461,11 +520,46 @@ def run_command(
     :param str pdb: Takes in a single test_id to bypasses test
         discover and just execute the test specified without launching any
         additional processes. A file name may be used in place of a test name.
+    :param bool dynamic: Enable dynamic scheduling
+    :param bool dynamic_progress: Annotate the output of a dynamic run
+        with the progress of the run (results rendered, percentage and
+        a rough ETA) next to each test. The count advances by one per
+        rendered result, and the total grows while the run reveals
+        tests the discovery did not schedule. On a --subunit output
+        the same annotation is written to stderr for every completed
+        result the parent sees on the stream. Has no effect when
+        dynamic is not set.
+    :param bool dynamic_debug: Enable the debug output of the dynamic
+        scheduler. Has no effect when dynamic is not set.
 
     :return return_code: The exit code for the command. 0 for success and > 0
         for failures.
     :rtype: int
     """
+    if dynamic and any(
+        (isolated, analyze_isolation, no_discover, pdb, worker_path, serial)
+    ):
+        msg = (
+            "--dynamic cannot be combined with --isolated, "
+            "--analyze-isolation, --no-discover, --pdb, --worker-file "
+            "or --serial: the dynamic scheduler does not support them\n"
+        )
+        stdout.write(msg)
+        return 2
+    if dynamic and sys.platform == "win32":
+        msg = "The dynamic scheduler is not supported on Windows\n"
+        stdout.write(msg)
+        return 2
+    if dynamic and os.environ.get("PYTHON"):
+        msg = (
+            "PYTHON is set in the environment: the dynamic scheduler "
+            "discovers the test tree and runs its workers in the "
+            "interpreter stestr itself runs with, and cannot honor it. "
+            "Run '<interpreter> -m stestr run --dynamic' for each "
+            "Python version instead, like pkgos-dh_auto_test does\n"
+        )
+        stdout.write(msg)
+        return 2
     try:
         repo = util.get_repo_open(repo_url=repo_url)
     # If a repo is not found, and there a stestr config exists just create it
@@ -502,6 +596,14 @@ def run_command(
         )
         stdout.write(msg)
         return 2
+    if dynamic and concurrency != 1:
+        # A dynamic run with a concurrency of 1 degenerates to the
+        # classic serial runner, which spawns no worker: the warning is
+        # only meaningful when the dynamic scheduler actually runs.
+        warnings.warn(
+            "WARNING: The dynamic scheduler is still experimental. "
+            "You might encounter issues while using it"
+        )
     if combine:
         latest_id = repo.latest_id()
         combine_id = str(latest_id)
@@ -654,6 +756,14 @@ def run_command(
             top_dir=top_dir,
             test_path=test_path,
             randomize=random,
+            dynamic=dynamic,
+            dynamic_progress=dynamic_progress,
+            dynamic_debug=dynamic_debug,
+            # When the id list was supplied by the user (--failing or
+            # --load-list) rather than produced by the listing of the
+            # project, an id missing from the discovery of a worker is
+            # expected and must not fail the run.
+            report_missing_ids=ids is None,
         )
         if isolated:
             result = 0
@@ -786,10 +896,27 @@ def _run_tests(
     try:
 
         def run_tests():
-            run_procs = [
-                ("subunit", output.ReturnCodeToSubunit(proc))
-                for proc in cmd.run_tests()
-            ]
+            # The dynamic scheduling mode returns a dict of a multiprocessing
+            # Process and the read end of a pipe from the worker, instead of
+            # a subprocess.Popen object. The mode used is determined by the
+            # fixture, checking cmd.dynamic ensures both always agree.
+            if not cmd.dynamic or cmd.concurrency == 1:
+                run_procs = [
+                    ("subunit", output.ReturnCodeToSubunit(proc))
+                    for proc in cmd.run_tests()
+                ]
+            else:
+                run_procs = [
+                    (
+                        "subunit",
+                        output.ReturnCodeToSubunit(
+                            proc["stream"],
+                            worker=proc["proc"],
+                            dynamic=True,
+                        ),
+                    )
+                    for proc in cmd.run_tests()
+                ]
             if not run_procs:
                 stdout.write("The specified regex doesn't match with anything")
                 return 1
@@ -806,6 +933,25 @@ def _run_tests(
                 suppress_attachments=suppress_attachments,
                 all_attachments=all_attachments,
                 show_binary_attachments=show_binary_attachments,
+                # The total number of tests of the run, for the progress
+                # annotation (--dynamic-progress). Only the dynamic
+                # scheduler knows it: the fixture computed it when
+                # scheduling the groups.
+                dynamic_progress_total=(
+                    getattr(cmd, "_total_tests", None) if cmd.dynamic_progress else None
+                ),
+                # The ids the scheduler scheduled, so that the
+                # annotation recognizes the results the suite rendered
+                # beyond the schedule and grows the total accordingly.
+                dynamic_progress_ids=(
+                    getattr(cmd, "_scheduled_ids", None)
+                    if cmd.dynamic_progress
+                    else None
+                ),
+                # The number of worker streams, so that the worker
+                # prefix of each result line is right-aligned on the
+                # width of the largest worker number.
+                worker_count=len(run_procs),
             )
 
         if not until_failure:

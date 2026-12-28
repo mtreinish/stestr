@@ -379,6 +379,18 @@ command. For instance, the tests that ``stestr run myfilter`` will run are
 shown by ``stestr list myfilter``. As with the run command, arguments to list
 are used to regex filter the tests.
 
+Discovering a large test tree imports every test module, and some modules
+are slow to import, so a discovery can stay silent for a long time. When
+the discovery takes more than 5 seconds, its progress is reported on
+stderr, one complete line per tick, with the total when it completes::
+
+  Discovering tests: 0
+  Discovering tests: 1024
+  Discovering tests: 6412.
+  Discovered 6412 tests in 63 seconds.
+
+A discovery that completes faster than that stays silent.
+
 Parallel testing
 ----------------
 
@@ -501,7 +513,136 @@ includes respecting the other scheduler options, like ``group_regex`` or
 There is also an option on ``stestr run``, ``--random`` to randomize the
 order of tests as they are passed to the workers. This is useful in certain
 use cases, especially when you want to test isolation between test cases.
+With the classic scheduler, the list of tests handed to each worker is
+shuffled, and the runner runs the tests in the order of that list: the
+runner only honors the order of a ``--load-list`` file when it is asked
+to (stestr passes ``--honor-list-order`` to it under ``--random``), so a
+``--load-list`` run without ``--random`` keeps the discovery order.
+Note that honoring the list order rebuilds the test suite as a plain
+``unittest.TestSuite``: custom suites returned by ``load_tests`` hooks
+(which carry their own ``run()``) are only preserved when the list order
+is not honored.
 
+Dynamic Scheduler
+-----------------
+
+There is a new under development dynamic scheduler mode that is being designed
+to hopefully replace the static scheduling that stestr currently uses by
+default. This new scheduler will sort all the test ids found during discovery
+based on timing data and alphabetical order just like the static scheduler,
+but this scheduler puts the list in a unified work queue. Then each individual
+test worker will query the queue for the next test to execute. This should
+result in a better worker balance than the static partitioning used by
+default which may translate to a better wall time.
+
+With the ``--random`` option, the order in which the groups are picked
+from the queue is randomized, as well as the order of the tests inside
+each group, instead of using the timing data based ordering. The
+grouping itself is preserved, so a group (e.g. a test class with a
+``group_regex`` config or ``parallel-class``) keeps its tests together
+on the worker that picked it. The option also works with the classic
+scheduler: the shuffled list of tests is fed to the runner, which runs
+them in the order of the list (see the ``--random`` section above).
+
+You can enable this new scheduler with the ``--dynamic`` flag to
+``stestr run``. This option should also be compatible with the grouping
+options described in the :ref:`group_regex` section. Using the two in
+combination will result in the scheduler working with the group of tests
+instead of individual tests. Options the dynamic scheduler cannot honor
+(``--serial``, ``--isolated``, ``--analyze-isolation``, ``--no-discover``,
+``--pdb`` and ``--worker-file``) are rejected instead of being silently
+ignored. A concurrency of 1 degenerates to the classic serial runner.
+
+The test tree is discovered once per run, in the parent process, which
+reports the progress of that discovery on stderr (one ``Discovering
+tests: N`` line every 5 seconds, and the total with the elapsed time
+when it completes). The workers are then forked from the parent and
+inherit the discovered tests through copy-on-write, so no worker
+imports the tree again. On a platform without ``fork``, or with the
+``STESTR_DYNAMIC_NO_FORK`` environment variable set, the workers are
+spawned instead and each one discovers the tree itself, like the
+runner subprocesses of the classic scheduler do.
+
+While a dynamic run is in progress, and with the ``--dynamic-progress``
+option, every test line of the run output is annotated with the progress
+of the run: the number of results already rendered, the corresponding
+percentage, the time elapsed since the beginning of the run, as measured
+by the parent process, and a rough ETA extrapolating the average wall
+clock duration of the completed tests to the remaining ones::
+
+    {3} [ 42/312 (13.5%) Time: 00:00:33, ETA: ~00:08:53] mypackage.tests.test_foo [0.012s] ... ok
+
+The total number of tests, by design, is not a constant: it may grow
+while the test suite is running. Some tests multiply at run time: a
+scenario-based test, for example, reports one result per scenario,
+while the discovery only saw the one scheduled test.
+
+A test that multiplies at run time reports its results for ids the
+scheduler never scheduled. The first of them takes the place of the
+scheduled test it replaces (the scheduled id itself never renders);
+every further one increases the total test count during the test
+suite run, and the percentage will be recalculated against this new
+total. If the test suite finishes, the run always ends on an exact
+``[N/N (100.0%)]`` line, where N is the number of results the suite
+actually rendered, even when that is more than the number of tests
+scheduled at discovery. A run whose workers died before rendering
+every scheduled test may end below 100%.
+
+The display is off by default. The elapsed time is measured on the
+clock of the parent process, not from the timestamps the test results
+carry: with many workers, the tests complete much faster than their
+results are rendered, so a timestamp-derived elapsed time would lag
+behind the wall clock. The ETA stays unknown until a first test has
+completed, and is only a rough estimate. On a
+``--subunit`` output, where the test lines are rendered by the consumer
+of the stream, the same annotation is written to stderr for every
+completed result it sees on the stream, interleaved with the output of
+the pipeline.
+
+The dynamic scheduler derives the generated test ids (e.g. the ids
+ddt generates from the iteration order of a set) with a shared hash
+seed: unless the user pinned ``PYTHONHASHSEED`` to a number, the run
+sets it to ``0`` for the child processes it spawns. In the default
+fork mode the ids are all derived by this process itself, during the
+discovery the workers inherit, under the seed this process was started
+with: pin ``PYTHONHASHSEED`` in the environment to keep the generated
+ids stable across fork-mode runs (the repository data, like the failure
+list and the timings, relies on it). In the spawn fallback (a platform
+without fork, or ``STESTR_DYNAMIC_NO_FORK`` set), the listing and every
+worker is a child process: the ``0`` export makes them share one seed,
+which also keeps the ids stable across runs. The variable is restored
+after the run.
+
+Do note that the dynamic scheduler is still experimental and hasn't been as
+thoroughly tested as the default scheduler. It may not work in every use
+case, if you encounter an issue with the scheduler please file a bug at:
+
+https://github.com/mtreinish/stestr/issues/new?template=bug_report.md
+
+This new scheduler does not currently work on Windows.
+
+Debugging the dynamic scheduler
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When tracking down a worker that seems stuck, the ``--dynamic-debug``
+option to ``stestr run``, to be used together with ``--dynamic``, makes
+the state of the run visible in real time:
+
+- Each worker logs to stderr the group of tests it picked from the
+  queue, and each test start (``START``) and completion (``DONE``) with
+  its duration.
+- A watchdog thread prints every 30 seconds how many groups of tests
+  already ran, how many are still pending, and how many workers are
+  still alive.
+- When no group of tests finished across two consecutive watchdog
+  ticks, the watchdog sends SIGUSR1 to the workers that are still
+  running, one at a time (each worker at most once per stall), and each
+  of them dumps its Python stack to stderr. The frames of a hung test
+  then show in the log, dumped by the worker's signal handler at the
+  point the worker was interrupted.
+
+The option has no effect without ``--dynamic``, or when the concurrency
+is 1 (in which case the tests run in the non-dynamic mode anyway).
 
 User Config Files
 -----------------

@@ -16,6 +16,8 @@
 import functools
 import os
 import sys
+import threading
+import time
 import unittest
 
 
@@ -75,6 +77,38 @@ def filter_by_ids(suite_or_case, test_ids):
     return suite_or_case
 
 
+def order_suite_by_ids(suite, test_ids):
+    """Order the tests of a suite according to a list of test ids.
+
+    Rebuilds the suite with the tests sorted in the order of test_ids:
+    the runner honors the order of the id list it was given (--random
+    feeds a shuffled list). Unknown ids are skipped, a duplicated id is
+    only run once, and ids of the suite that are not in the list (which
+    the discovery kept but the list did not mention) are appended at the
+    end in their original order, so that no test is lost.
+
+    :param suite: A test suite.
+    :param test_ids: The ordered test ids.
+    :return: A new unittest.TestSuite with the tests in order.
+    """
+    by_id = {}
+    for test in iterate_tests(suite):
+        by_id.setdefault(test.id(), test)
+    ordered = []
+    seen = set()
+    for test_id in test_ids:
+        if test_id in seen:
+            continue
+        seen.add(test_id)
+        test = by_id.pop(test_id, None)
+        if test is not None:
+            ordered.append(test)
+    # The tests the list did not mention keep running at the end, in
+    # their original order.
+    ordered.extend(by_id.values())
+    return unittest.TestSuite(ordered)
+
+
 def iterate_tests(test_suite_or_case):
     """Iterate through all of the test cases in 'test_suite_or_case'."""
     try:
@@ -117,6 +151,93 @@ def list_test(test):
         else:
             test_ids.append(test.id())
     return test_ids, errors
+
+
+class ListingProgress:
+    """Report the progress of a test discovery while it runs.
+
+    Discovering a test tree imports every test module, which for a
+    large tree can stay silent for minutes when a module is slow to
+    import or when a load_tests hook builds its tests. While the
+    enumeration runs, the count of the tests found so far is written
+    to the stream every ``interval`` seconds, one complete line per
+    tick, so that line-oriented build logs (sbuild, Jenkins) show each
+    count as it happens. When the discovery completes and anything was
+    printed, the total and the elapsed time are written, for example::
+
+        Discovering tests: 0
+        Discovering tests: 39
+        Discovering tests: 293.
+        Discovered 293 tests in 42 seconds.
+
+    A discovery that completes before the first tick prints nothing,
+    so that the output of a fast project is left unchanged.
+    """
+
+    def __init__(self, interval=5.0, stream=None):
+        self._interval = interval
+        self._stream = sys.stderr if stream is None else stream
+        self._count = 0
+        self._started = time.monotonic()
+        self._ticked = False
+        self._stop = threading.Event()
+        # The clock starts now, so that a tree whose very first module
+        # is slow to import is covered too. The ticker is a daemon: a
+        # child that dies without reaching done() (an interpreter
+        # exiting on an error) does not wait for it.
+        self._thread = threading.Thread(target=self._tick_loop, daemon=True)
+        self._thread.start()
+
+    def bump(self, count):
+        """Add the tests of a loaded module to the count found so far."""
+        self._count += count
+
+    def _tick_loop(self):
+        while not self._stop.wait(self._interval):
+            self._write("Discovering tests: %d\n" % self._count)
+
+    def _write(self, message):
+        self._ticked = True
+        self._stream.write(message)
+        self._stream.flush()
+
+    def done(self):
+        """Stop ticking, and report the total if anything was printed."""
+        self._stop.set()
+        self._thread.join()
+        if not self._ticked:
+            return
+        elapsed = int(time.monotonic() - self._started)
+        self._write("Discovering tests: %d.\n" % self._count)
+        self._stream.write(
+            "Discovered %d tests in %d seconds.\n" % (self._count, elapsed)
+        )
+        self._stream.flush()
+
+
+class ListingTestLoader(unittest.TestLoader):
+    """A TestLoader that counts the tests as the discovery finds them.
+
+    When ``report`` is true, a ListingProgress is created right away,
+    so that its clock covers the import of the very first test module,
+    and every module load feeds it the number of tests the module
+    defines. Without ``report`` -- the child processes that run the
+    tests also discover the tree -- nothing is created and nothing is
+    reported.
+    """
+
+    def __init__(self, report=False, interval=5.0, stream=None):
+        super().__init__()
+        self.listing_progress = ListingProgress(interval, stream) if report else None
+
+    def loadTestsFromModule(self, module, *args, **kwargs):
+        suite = super().loadTestsFromModule(module, *args, **kwargs)
+        if self.listing_progress is not None and suite is not None:
+            # A load_tests hook may return None (gnocchi's
+            # functional_live gabbi module, when GNOCCHI_ENDPOINT is not
+            # set): the discovery then yields no tests for the module.
+            self.listing_progress.bump(suite.countTestCases())
+        return suite
 
 
 class TestProgram(unittest.TestProgram):
@@ -173,6 +294,7 @@ class TestProgram(unittest.TestProgram):
         # XXX: Local edit (see http://bugs.python.org/issue22860)
         self.listtests = False
         self.load_list = None
+        self.honor_list_order = False
         self.testRunner = testRunner
         self.testLoader = testLoader
         self.progName = os.path.basename(argv[0])
@@ -190,6 +312,16 @@ class TestProgram(unittest.TestProgram):
                 source.close()
             test_ids = {line.strip().decode("utf-8") for line in lines}
             self.test = filter_by_ids(self.test, test_ids)
+            if self.honor_list_order:
+                # The order of the list file is honored only when asked:
+                # --random feeds the runner a shuffled list and asks for
+                # that order, while the default parallel scheduler keeps
+                # the tests in the discovery order (reordering them here
+                # would also flatten the suites the load_tests hooks
+                # built, losing their custom run()).
+                self.test = order_suite_by_ids(
+                    self.test, [line.strip().decode("utf-8") for line in lines]
+                )
         # XXX: Local edit (see http://bugs.python.org/issue22860)
         if not self.listtests:
             self.runTests()
@@ -221,6 +353,15 @@ class TestProgram(unittest.TestProgram):
             default=None,
             help="Specifies a file containing test ids, only tests matching "
             "those ids are executed",
+        )
+        parser.add_argument(
+            "--honor-list-order",
+            dest="honor_list_order",
+            default=False,
+            action="store_true",
+            help="Run the tests in the order of the --load-list file "
+            "instead of the discovery order. Used by stestr run "
+            "--random, which feeds a shuffled list",
         )
         return parser
 

@@ -18,7 +18,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import textwrap
+import unittest
 
 import fixtures
 import subunit as subunit_lib
@@ -94,7 +97,6 @@ class TestReturnCodes(base.TestCase):
                 "%s" % cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
             out, err = p.communicate()
-
         if not subunit:
             self.assertEqual(
                 p.returncode,
@@ -158,6 +160,45 @@ class TestReturnCodes(base.TestCase):
             inclusion_list.write("passing")
         cmd = "stestr run --include-list %s" % path
         self.assertRunExit(cmd, 0)
+
+    def test_dynamic_discovers_once(self):
+        # The dynamic scheduler imports the test tree once for the whole
+        # run: the parent discovers in-process and the workers fork from
+        # it, inheriting the discovered tests through copy-on-write. A
+        # test module counting its own imports is therefore imported
+        # exactly once, whatever the number of workers. The concurrency
+        # is passed explicitly: with the default one, a host with a
+        # single CPU degenerates the run to the classic serial runner,
+        # which imports the tree in each of its subprocesses.
+        counter_path = os.path.join(self.test_dir, "imports")
+        with open(os.path.join(self.test_dir, "test_counter.py"), "w") as f:
+            f.write(
+                textwrap.dedent(
+                    """
+                    import os
+
+                    _COUNTER = os.path.join(os.path.dirname(__file__),
+                                            "imports")
+
+                    with open(_COUNTER, "a") as counter:
+                        counter.write("1")
+
+                    import unittest
+
+
+                    class TestCounter(unittest.TestCase):
+                        def test_counter(self):
+                            self.assertTrue(True)
+                    """
+                )
+            )
+        self.assertRunExit("stestr run --dynamic --concurrency 2 passing", 0)
+        with open(counter_path) as counter:
+            self.assertEqual(
+                1,
+                len(counter.read()),
+                "the test tree was imported more " "than once by the dynamic run",
+            )
 
     def test_serial_passing(self):
         self.assertRunExit("stestr run --serial passing", 0)
@@ -429,6 +470,206 @@ class TestReturnCodes(base.TestCase):
         stdout = fixtures.StringStream("stdout")
         self.useFixture(stdout)
         self.assertEqual(1, run.run_command(concurrency="1", stdout=stdout.stream))
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_passing(self):
+        self.assertRunExit("stestr run --dynamic --concurrency 2 passing", 0)
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_fails(self):
+        # A dynamic run with failing tests exits 1 like the parallel one.
+        self.assertRunExit("stestr run --dynamic --concurrency 2", 1)
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_run_set_generated_ids(self):
+        # Test generators like ddt derive the generated test ids from the
+        # iteration order of sets (e.g. @ddt.data(*a_frozenset)), which
+        # depends on the per-process hash seed: the listing process and
+        # the workers must share one seed, or the workers cannot find the
+        # listed tests.
+        with open(os.path.join(self.test_dir, "test_setgen.py"), "w") as f:
+            f.write(
+                "import unittest\n"
+                "_STATES = frozenset(\n"
+                "    ('active', 'adopting', 'available', 'cleaning', 'enroll',\n"
+                "     'error', 'manageable', 'rescue', 'rescuing', 'servicing',\n"
+                "     'unrescuing', 'verifying'))\n"
+                "\n"
+                "\n"
+                "class TestSetGen(unittest.TestCase):\n"
+                "    def test_destroy(self, state):\n"
+                "        pass\n"
+                "\n"
+                "\n"
+                "for _i, _s in enumerate(_STATES):\n"
+                "    def _m(self, _s=_s):\n"
+                "        pass\n"
+                "    setattr(TestSetGen, 'test_destroy_%d_%s' % (_i, _s), _m)\n"
+                "delattr(TestSetGen, 'test_destroy')\n"
+            )
+        # The command runs with PYTHONHASHSEED removed from the
+        # environment: tox exports one, which would make the test pass
+        # even without the seed sharing of the fixture.
+        out, err = self.assertRunExit(
+            "env -u PYTHONHASHSEED stestr run --dynamic --concurrency 2 setgen", 0
+        )
+        self.assertIn("Passed: 12", out.decode())
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_subunit_failing(self):
+        self.assertRunExit(
+            "stestr run --dynamic --concurrency 2 --subunit failing",
+            0,
+            subunit=True,
+        )
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_progress_display(self):
+        # The progress display is opt-in with --dynamic-progress: with
+        # the subunit-trace output every test line is annotated with the
+        # progress of the run (tests done, percentage and a rough ETA).
+        out, err = self.assertRunExit(
+            "stestr run --dynamic --dynamic-progress --concurrency 2 passing", 0
+        )
+        self.assertRegex(
+            out.decode(),
+            r"\{ *\d+\} \[ \d+/\d+ \(\d+\.\d%\) Time: "
+            r"(\d+:\d+:\d+|unknown), ETA: (~\d+:\d+:\d+|unknown)\] ",
+        )
+        # The annotation counts the results as the parent renders them:
+        # the first line of the output shows 1 test done, and the count
+        # advances by exactly one per line. A counter shared with the
+        # workers instead would start far into the run (the workers
+        # complete tests faster than the parent renders them) and
+        # repeat the same number across consecutive lines.
+        counts = [
+            (int(m.group(1)), int(m.group(2)))
+            for m in re.finditer(r"\[ *(\d+)/(\d+) \(", out.decode())
+        ]
+        self.assertEqual(1, counts[0][0])
+        self.assertEqual([n for n, _ in counts], list(range(1, len(counts) + 1)))
+        self.assertEqual({t for _, t in counts}, {counts[0][1]})
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_progress_subunit_display(self):
+        # On a --subunit output the per-test lines are rendered by the
+        # consumer of the stream: the same progress annotation is
+        # written to stderr for every completed test instead.
+        out, err = self.assertRunExit(
+            "stestr run --dynamic --dynamic-progress --concurrency 2 passing"
+            " --subunit",
+            0,
+        )
+        self.assertRegex(
+            err.decode(),
+            r"\[ \d+/\d+ \(\d+\.\d%\) Time: (\d+:\d+:\d+|unknown), "
+            r"ETA: (~\d+:\d+:\d+|unknown)\] \S+",
+        )
+        # Like on the trace output, the annotations written to stderr
+        # count the completed results seen on the stream: one per
+        # annotation, starting at one.
+        counts = [
+            (int(m.group(1)), int(m.group(2)))
+            for m in re.finditer(r"\[ *(\d+)/(\d+) \(", err.decode())
+        ]
+        self.assertEqual(1, counts[0][0])
+        self.assertEqual([n for n, _ in counts], list(range(1, len(counts) + 1)))
+        self.assertEqual({t for _, t in counts}, {counts[0][1]})
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_progress_disabled_by_default(self):
+        # Without --dynamic-progress no progress annotation is displayed
+        # on the trace output, and the workers stay silent on stderr.
+        out, err = self.assertRunExit("stestr run --dynamic --concurrency 2 passing", 0)
+        self.assertNotRegex(out.decode(), r"\[ \d+/\d+ \(\d+\.\d%\) Time:")
+        self.assertNotRegex(err.decode(), r"\[ \d+/\d+ \(\d+\.\d%\) Time:")
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_subunit_passing(self):
+        self.assertRunExit(
+            "stestr run --dynamic --concurrency 2 passing --subunit",
+            0,
+            subunit=True,
+        )
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_printing_captures_framed_stdout(self):
+        # The stdout of the tests must reach the parent as framed subunit
+        # file attachments, not as raw non-subunit bytes interleaved with
+        # the packets of the runners: the parser scans raw bytes one byte
+        # at a time, which throttles a run whose tests print (e.g. the
+        # debug logs of a project) to that scan and freezes the workers
+        # behind their full output pipes.
+        with open(os.path.join(self.test_dir, "test_printing.py"), "w") as f:
+            f.write(
+                "import unittest\n"
+                "\n"
+                "\n"
+                "class TestPrinting(unittest.TestCase):\n"
+                "    def test_prints(self):\n"
+                "        for _ in range(50):\n"
+                "            print('déjà vu stdout' * 200)\n"
+            )
+        out, err = self.assertRunExit(
+            "stestr run --dynamic --concurrency 2 printing --subunit", 0
+        )
+        # A stream of packets only: any raw non-subunit byte would make
+        # the parser raise here.
+        stream = subunit_lib.ByteStreamToStreamResult(
+            io.BytesIO(out), non_subunit_name=None
+        )
+        events = []
+        tests = []
+
+        class _Attachments(testtools.StreamResult):
+            def status(self, **kwargs):
+                has_content = kwargs.get("file_bytes")
+                if kwargs.get("file_name") == "stdout" and has_content:
+                    events.append(kwargs)
+
+        outcomes = testtools.StreamToDict(tests.append)
+        result = testtools.CopyStreamResult([outcomes, _Attachments()])
+        result.startTestRun()
+        try:
+            stream.run(result)
+        finally:
+            result.stopTestRun()
+        statuses = {test["id"]: test["status"] for test in tests}
+        self.assertEqual(
+            ["success"],
+            [s for i, s in statuses.items() if "test_printing" in i],
+        )
+        content = b"".join(bytes(event["file_bytes"]) for event in events)
+        self.assertIn("déjà vu stdout".encode("utf8"), content)
+        # The captured stdout carries no test id, like the raw
+        # non-subunit bytes it replaces.
+        attributed = [event["test_id"] for event in events if event["test_id"]]
+        self.assertEqual([], attributed)
+
+    @unittest.skipIf(sys.platform == "win32", "dynamic mode is not supported")
+    def test_dynamic_printing_does_not_flood_the_output(self):
+        # The captured stdout is echoed to the output like any
+        # unattached output always was (one framed chunk per capture
+        # flush, instead of the raw byte-by-byte scan), and the result
+        # line that follows starts on a fresh line.
+        with open(os.path.join(self.test_dir, "test_printing.py"), "w") as f:
+            f.write(
+                "import unittest\n"
+                "\n"
+                "\n"
+                "class TestPrinting(unittest.TestCase):\n"
+                "    def test_prints(self):\n"
+                "        print('captured stdout marker')\n"
+            )
+        out, err = self.assertRunExit(
+            "stestr run --dynamic --concurrency 2 printing", 0
+        )
+        self.assertIn(b"captured stdout marker", out)
+        self.assertRegex(
+            out.decode(),
+            r"captured stdout marker\n\{ *\d+\} tests\.test_printing"
+            r"\.TestPrinting\.test_prints \[",
+        )
 
     def test_serial_fails_from_func(self):
         stdout = fixtures.StringStream("stdout")
