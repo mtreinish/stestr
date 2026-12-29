@@ -12,6 +12,7 @@
 
 """Tests for the file repository implementation."""
 
+import dbm.dumb
 import os.path
 import shutil
 import tempfile
@@ -144,6 +145,16 @@ class TestFileRepository(base.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(repo.base, "0")))
         os.chmod(os.path.join(repo.base, "0"), 0000)
         self.assertRaises(IOError, repo.get_test_run, "0")
+
+    def test_get_test_times_ignores_malformed_duration(self):
+        repo = self.useFixture(FileRepositoryFixture()).repo
+        with dbm.dumb.open(os.path.join(repo.base, "times.dbm"), "c") as db:
+            db["valid"] = b"7.8e-05"
+            db["truncated"] = b"7.8e-"
+
+        times = repo.get_test_times(["valid", "truncated", "missing"])
+        self.assertEqual({"valid": 7.8e-05}, times["known"])
+        self.assertEqual({"truncated", "missing"}, times["unknown"])
 
     def test_get_metadata(self):
         repo = self.useFixture(FileRepositoryFixture()).repo
