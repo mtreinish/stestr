@@ -173,13 +173,11 @@ class Repository(repository.AbstractRepository):
                 if type(test_id) != str:
                     test_id = test_id.encode("utf8")
                 stripped_test_id = utils.cleanup_test_name(test_id)
-                # gdbm does not support get().
                 try:
-                    duration = db[stripped_test_id]
-                except KeyError:
-                    duration = None
-                if duration is not None:
-                    result[test_id] = float(duration)
+                    result[test_id] = float(db[stripped_test_id])
+                except (KeyError, ValueError):
+                    # Treat missing or malformed durations as unknown.
+                    continue
             return result
         finally:
             db.close()
