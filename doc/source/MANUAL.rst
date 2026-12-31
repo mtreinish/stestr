@@ -285,6 +285,24 @@ priority and no attachments will be printed for successful tests. If either
 ``--suppress-attachments`` or ``--all-attachments`` is set via the CLI it
 will take precedence over matching options set in the user config file.
 
+Running without saving results
+------------------------------
+
+Use ``--no-store`` to try a test run without changing the project's test
+history. For example, to try a different number of workers::
+
+  $ stestr run --no-store --concurrency 4
+
+stestr uses a temporary repository for the duration of the command. It
+removes that repository when the command finishes, even if a test fails.
+``stestr last`` still shows the last saved run.
+
+``--failing`` and ``--analyze-isolation`` can read failures from the saved
+repository. The reruns and intermediate isolation results stay in the
+temporary repository. ``--slowest`` reports timings from the temporary run.
+``--no-store`` and ``--combine`` are mutually exclusive.
+
+
 Combining Test Results
 ----------------------
 There is sometimes a use case for running a single test suite split between
