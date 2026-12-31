@@ -19,6 +19,7 @@ import os
 import os.path
 import subprocess
 import sys
+import tempfile
 
 from cliff import command
 import subunit
@@ -49,7 +50,7 @@ def _to_int(possible, default=0, out=sys.stderr):
 
 
 class Run(command.Command):
-    """Run the tests for a project and store them into the repository.
+    """Run the tests for a project and store the results unless --no-store is set.
 
     Without --subunit, the process exit code will be non-zero if the test
     run was not successful. However, with --subunit, the process exit code
@@ -182,12 +183,18 @@ class Run(command.Command):
             help="Randomize the test order after they are "
             "partitioned into separate workers",
         )
-        parser.add_argument(
+        storage = parser.add_mutually_exclusive_group()
+        storage.add_argument(
             "--combine",
             action="store_true",
             default=False,
             help="Combine the results from the test run with "
             "the last run in the repository",
+        )
+        storage.add_argument(
+            "--no-store",
+            action="store_true",
+            help="Run tests without saving results to the project repository.",
         )
         parser.add_argument(
             "--no-subunit-trace",
@@ -248,6 +255,14 @@ class Run(command.Command):
         return parser
 
     def take_action(self, parsed_args):
+        if parsed_args.no_store:
+            # Keep intermediate runs available for isolation analysis and
+            # --slowest until the entire command has finished.
+            with tempfile.TemporaryDirectory(prefix="stestr-") as repo_url:
+                return self._run(parsed_args, repo_url)
+        return self._run(parsed_args, self.app_args.repo_url)
+
+    def _run(self, parsed_args, repo_url):
         user_conf = user_config.get_user_config(self.app_args.user_config)
         filters = parsed_args.filters
         args = parsed_args
@@ -306,9 +321,19 @@ class Run(command.Command):
             )
             stdout.write(msg)
             return 2
+        history_repo = None
+        if args.no_store and (args.failing or args.analyze_isolation):
+            try:
+                history_repo = util.get_repo_open(repo_url=self.app_args.repo_url)
+            except repository.RepositoryNotFound:
+                pass
+            if history_repo is None or not history_repo.count():
+                stdout.write("No previous test results found.\n")
+                return 1
         result = run_command(
             config=self.app_args.config,
-            repo_url=self.app_args.repo_url,
+            repo_url=repo_url,
+            history_repo=history_repo,
             test_path=self.app_args.test_path,
             top_dir=self.app_args.top_dir,
             group_regex=self.app_args.group_regex,
@@ -344,7 +369,7 @@ class Run(command.Command):
         if getattr(user_conf, "run", False):
             user_slowest = user_conf.run.get("slowest", False)
         if args.slowest or user_slowest:
-            slowest.slowest(repo_url=self.app_args.repo_url)
+            slowest.slowest(repo_url=repo_url)
 
         return result
 
@@ -397,6 +422,7 @@ def run_command(
     all_attachments=False,
     show_binary_attachments=True,
     pdb=False,
+    history_repo=None,
 ):
     """Function to execute the run command
 
@@ -407,6 +433,8 @@ def run_command(
 
     :param str config: The path to the stestr config file. Must be a string.
     :param str repo_url: The url of the repository to use.
+    :param history_repo: Optional repository to read prior failures from when
+        the current run writes results to a separate repository.
     :param str test_path: Set the test path to use for unittest discovery.
         If both this and the corresponding config file option are set, this
         value will be used.
@@ -621,8 +649,10 @@ def run_command(
             show_binary_attachments=show_binary_attachments,
         )
 
+    if history_repo is None:
+        history_repo = repo
     if failing or analyze_isolation:
-        ids = _find_failing(repo)
+        ids = _find_failing(history_repo)
     else:
         ids = None
     if load_list:
@@ -714,7 +744,7 @@ def run_command(
             )
     else:
         # Where do we source data about the cause of conflicts.
-        latest_run = repo.get_latest_run()
+        latest_run = history_repo.get_latest_run()
         # Stage one: reduce the list of failing tests (possibly further
         # reduced by testfilters) to eliminate fails-on-own tests.
         spurious_failures = set()
@@ -734,7 +764,7 @@ def run_command(
                 test_path=test_path,
                 top_dir=top_dir,
             )
-            if not _run_tests(cmd, until_failure):
+            if not _run_tests(cmd, until_failure, repo_url=repo_url):
                 # If the test was filtered, it won't have been run.
                 if test_id in repo.get_test_ids(repo.latest_id()):
                     spurious_failures.add(test_id)

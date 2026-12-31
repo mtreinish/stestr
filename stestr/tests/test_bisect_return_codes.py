@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 
+from stestr.repository import util
 from stestr.tests import base
 
 
@@ -50,6 +51,13 @@ class TestBisectReturnCodes(base.TestCase):
         subprocess.call("stestr init", shell=True)
 
     def test_bisect_serial_fail_detected(self):
+        self._check_bisect("")
+
+    def test_bisect_no_store(self):
+        self._check_bisect("--no-store")
+        self.assertEqual(1, util.get_repo_open().count())
+
+    def _check_bisect(self, extra_args):
         p = subprocess.Popen(
             "stestr run --serial",
             shell=True,
@@ -64,7 +72,7 @@ class TestBisectReturnCodes(base.TestCase):
             "Stdout: %s\nStderr: %s" % (out, err),
         )
         p_analyze = subprocess.Popen(
-            "stestr --user-config stestr.yaml run --analyze-isolation",
+            "stestr --user-config stestr.yaml run --analyze-isolation " + extra_args,
             shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

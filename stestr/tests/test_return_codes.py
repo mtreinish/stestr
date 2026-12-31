@@ -26,6 +26,7 @@ import testtools
 
 from stestr.commands import list as list_cmd
 from stestr.commands import run
+from stestr.repository import util
 from stestr.tests import base
 
 
@@ -130,6 +131,29 @@ class TestReturnCodes(base.TestCase):
 
     def test_parallel_passing(self):
         self.assertRunExit("stestr run passing", 0)
+
+    def test_no_store_without_repository(self):
+        os.rename(".stestr", "saved-repo")
+        out, _ = self.assertRunExit(
+            "stestr run --no-store --concurrency=2 --slowest passing", 0
+        )
+        self.assertIn(b"Runtime (s)", out)
+        self.assertFalse(os.path.exists(".stestr"))
+
+    def test_no_store_preserves_results(self):
+        self.assertRunExit("stestr run failing", 1)
+        self.assertRunExit("stestr run --no-store passing", 0)
+        out, _ = self.assertRunExit("stestr run --no-store --failing", 1)
+        self.assertIn(b"tests.test_failing", out)
+        self.assertRunExit("stestr last", 1)
+        self.assertEqual(1, util.get_repo_open().count())
+
+    def test_no_store_analysis_without_history(self):
+        out, _ = self.assertRunExit("stestr run --no-store --analyze-isolation", 1)
+        self.assertIn(b"No previous test results", out)
+
+    def test_no_store_conflicts_with_combine(self):
+        self.assertRunExit("stestr run --no-store --combine passing", 2)
 
     def test_parallel_passing_bad_regex(self):
         self.assertRunExit("stestr run bad.regex.foobar", 1)
